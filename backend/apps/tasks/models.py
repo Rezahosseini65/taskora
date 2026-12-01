@@ -138,9 +138,8 @@ class Task(models.Model):
             ),
             models.CheckConstraint(
                 condition=(
-                    Q(start_date__isnull=True)
-                    | Q(due_date__isnull=True)
-                    | Q(start_date__lte=F("due_date"))
+                    Q(due_date__isnull=True)
+                    | Q(start_date__isnull=False, start_date__lte=F("due_date"))
                 ),
                 name="ck_task_dates_valid",
             ),
