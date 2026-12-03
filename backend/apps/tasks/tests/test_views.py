@@ -1,0 +1,487 @@
+from django.utils import timezone
+
+from rest_framework import status
+from rest_framework.test import APITestCase
+
+from apps.organizations.models import (
+    MembershipPolicy,
+    MembershipStatus as OrganizationMembershipStatus,
+    OrganizationMembership,
+)
+from apps.organizations.services import create_organization, join_organization
+from apps.workspaces.services import create_workspace, join_workspace
+from apps.workspaces.models import (
+    MembershipStatus as WorkspaceMembershipStatus,
+    WorkspaceMembership,
+)
+from apps.boards.services import create_board
+from apps.tasks.models import Task
+from apps.tasks.services import create_task
+from apps.users.models import User
+
+
+class TaskListCreateViewTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = User.objects.create_user(
+            email="task-api-owner@example.com",
+            password="TestPassword123!",
+        )
+        cls.member = User.objects.create_user(
+            email="task-api-member@example.com",
+            password="TestPassword123!",
+        )
+
+        cls.organization = create_organization(
+            name="Task API Organization",
+            created_by=cls.owner,
+            membership_policy=MembershipPolicy.PUBLIC,
+        )
+
+        cls.workspace = create_workspace(
+            organization=cls.organization,
+            name="Task API Workspace",
+            created_by=cls.owner,
+            membership_policy=MembershipPolicy.PUBLIC,
+        )
+
+        join_organization(
+            organization=cls.organization,
+            user=cls.member,
+        )
+        join_workspace(
+            workspace=cls.workspace,
+            user=cls.member,
+        )
+
+    def setUp(self):
+        self.board = create_board(
+            workspace=self.workspace,
+            name=f"Board {self._testMethodName}",
+            created_by=self.owner,
+        )
+        self.board_list = self.board.lists.get(position=1)
+
+        self.url = (
+            f"/api/tasks/board-lists/{self.board_list.pk}/tasks/"
+        )
+
+        self.client.force_authenticate(user=self.member)
+
+    def test_authenticated_member_can_list_tasks(self):
+        first_task = create_task(
+            board_list=self.board_list,
+            title="First task",
+            created_by=self.owner,
+        )
+        second_task = create_task(
+            board_list=self.board_list,
+            title="Second task",
+            created_by=self.owner,
+        )
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data), 2)
+        self.assertEqual(response.data[0]["id"], str(first_task.pk))
+        self.assertEqual(response.data[1]["id"], str(second_task.pk))
+
+    def test_deleted_tasks_are_excluded_from_list(self):
+        active_task = create_task(
+            board_list=self.board_list,
+            title="Active task",
+            created_by=self.owner,
+        )
+        deleted_task = create_task(
+            board_list=self.board_list,
+            title="Deleted task",
+            created_by=self.owner,
+        )
+
+        deleted_task.deleted_at = timezone.now()
+        deleted_task.save(update_fields=["deleted_at"])
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data), 1)
+        self.assertEqual(response.data[0]["id"], str(active_task.pk))
+
+    def test_unauthenticated_user_cannot_list_tasks(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_inactive_workspace_member_cannot_list_tasks(self):
+        from apps.workspaces.models import WorkspaceMembership, MembershipStatus
+
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=self.member,
+        ).update(status=MembershipStatus.SUSPENDED)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_inactive_organization_member_cannot_list_tasks(self):
+        from apps.organizations.models import OrganizationMembership, MembershipStatus
+
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.member,
+        ).update(status=MembershipStatus.SUSPENDED)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_nonexistent_board_list_returns_bad_request(self):
+        response = self.client.get(
+            "/api/tasks/board-lists/00000000-0000-0000-0000-000000000000/tasks/"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_member_can_create_task(self):
+        payload = {
+            "title": "New task",
+            "description": "Created through API",
+            "priority": "high",
+        }
+
+        response = self.client.post(
+            self.url,
+            payload,
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["title"], "New task")
+        self.assertEqual(response.data["description"], "Created through API")
+        self.assertEqual(response.data["priority"], "high")
+        self.assertEqual(response.data["position"], 1)
+        self.assertEqual(response.data["created_by"], self.member.pk)
+
+        self.assertTrue(
+            Task.objects.filter(
+                board_list=self.board_list,
+                title="New task",
+                created_by=self.member,
+            ).exists()
+        )
+
+    def test_member_can_create_task_with_assignees(self):
+        payload = {
+            "title": "Assigned task",
+            "assignee_ids": [str(self.owner.pk)],
+        }
+
+        response = self.client.post(
+            self.url,
+            payload,
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["title"], "Assigned task")
+        self.assertEqual(len(response.data["assignees"]), 1)
+        self.assertEqual(
+            response.data["assignees"][0]["id"],
+            str(self.owner.pk),
+        )
+
+    def test_create_task_rejects_blank_title(self):
+        response = self.client.post(
+            self.url,
+            {"title": "   "},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_create_task_rejects_nonexistent_assignee(self):
+        payload = {
+            "title": "Task with invalid assignee",
+            "assignee_ids": [
+                "00000000-0000-0000-0000-000000000000",
+            ],
+        }
+
+        response = self.client.post(
+            self.url,
+            payload,
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_unauthenticated_user_cannot_create_task(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.client.post(
+            self.url,
+            {"title": "Unauthenticated task"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+
+class TaskDetailViewTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = User.objects.create_user(
+            email="task-detail-owner@example.com",
+            password="TestPassword123!",
+        )
+        cls.member = User.objects.create_user(
+            email="task-detail-member@example.com",
+            password="TestPassword123!",
+        )
+
+        cls.organization = create_organization(
+            name="Task Detail Organization",
+            created_by=cls.owner,
+            membership_policy=MembershipPolicy.PUBLIC,
+        )
+
+        cls.workspace = create_workspace(
+            organization=cls.organization,
+            name="Task Detail Workspace",
+            created_by=cls.owner,
+            membership_policy=MembershipPolicy.PUBLIC,
+        )
+
+        join_organization(
+            organization=cls.organization,
+            user=cls.member,
+        )
+        join_workspace(
+            workspace=cls.workspace,
+            user=cls.member,
+        )
+
+    def setUp(self):
+        self.board = create_board(
+            workspace=self.workspace,
+            name=f"Board {self._testMethodName}",
+            created_by=self.owner,
+        )
+        self.board_list = self.board.lists.get(position=1)
+
+        self.task = create_task(
+            board_list=self.board_list,
+            title="Original task",
+            created_by=self.member,
+        )
+
+        self.url = f"/api/tasks/{self.task.pk}/"
+
+        self.client.force_authenticate(user=self.member)
+
+    # --------------------------------------------------
+    # GET
+    # --------------------------------------------------
+
+    def test_member_can_retrieve_task(self):
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["id"], str(self.task.pk))
+        self.assertEqual(response.data["title"], "Original task")
+
+    def test_owner_can_retrieve_task_created_by_member(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["id"], str(self.task.pk))
+
+    def test_deleted_task_cannot_be_retrieved(self):
+        self.task.deleted_at = timezone.now()
+        self.task.save(update_fields=["deleted_at"])
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_nonexistent_task_returns_bad_request(self):
+        response = self.client.get(
+            "/api/tasks/00000000-0000-0000-0000-000000000000/"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_inactive_workspace_member_cannot_retrieve_task(self):
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=self.member,
+        ).update(status=WorkspaceMembershipStatus.SUSPENDED)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_inactive_organization_member_cannot_retrieve_task(self):
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.member,
+        ).update(status=OrganizationMembershipStatus.SUSPENDED)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_unauthenticated_user_cannot_retrieve_task(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    # --------------------------------------------------
+    # PATCH
+    # --------------------------------------------------
+
+    def test_member_can_update_own_task(self):
+        response = self.client.patch(
+            self.url,
+            {"title": "Updated by member"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["title"], "Updated by member")
+
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.title, "Updated by member")
+
+    def test_owner_can_update_task_created_by_member(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.url,
+            {"title": "Updated by owner"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["title"], "Updated by owner")
+
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.title, "Updated by owner")
+
+    def test_member_cannot_update_task_created_by_another_member(self):
+        other_task = create_task(
+            board_list=self.board_list,
+            title="Other member task",
+            created_by=self.owner,
+        )
+
+        response = self.client.patch(
+            f"/api/tasks/{other_task.pk}/",
+            {"title": "Unauthorized update"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+        other_task.refresh_from_db()
+        self.assertEqual(other_task.title, "Other member task")
+
+    def test_update_task_rejects_blank_title(self):
+        response = self.client.patch(
+            self.url,
+            {"title": "   "},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.title, "Original task")
+
+    def test_update_task_rejects_invalid_date_range(self):
+        response = self.client.patch(
+            self.url,
+            {
+                "start_date": "2026-12-10",
+                "due_date": "2026-12-01",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.task.refresh_from_db()
+        self.assertIsNone(self.task.start_date)
+        self.assertIsNone(self.task.due_date)
+
+    def test_unauthenticated_user_cannot_update_task(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.client.patch(
+            self.url,
+            {"title": "Unauthorized update"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    # --------------------------------------------------
+    # DELETE
+    # --------------------------------------------------
+
+    def test_member_can_delete_own_task(self):
+        response = self.client.delete(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+
+        self.task.refresh_from_db()
+        self.assertIsNotNone(self.task.deleted_at)
+
+    def test_owner_can_delete_task_created_by_member(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+
+        self.task.refresh_from_db()
+        self.assertIsNotNone(self.task.deleted_at)
+
+    def test_member_cannot_delete_task_created_by_another_member(self):
+        other_task = create_task(
+            board_list=self.board_list,
+            title="Other member task",
+            created_by=self.owner,
+        )
+
+        response = self.client.delete(
+            f"/api/tasks/{other_task.pk}/"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+        other_task.refresh_from_db()
+        self.assertIsNone(other_task.deleted_at)
+
+    def test_deleted_task_cannot_be_deleted_again(self):
+        self.task.deleted_at = timezone.now()
+        self.task.save(update_fields=["deleted_at"])
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_unauthenticated_user_cannot_delete_task(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)

@@ -1,3 +1,465 @@
-from django.shortcuts import render
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db.models import Prefetch
 
-# Create your views here.
+from rest_framework import status
+from rest_framework.exceptions import ValidationError
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from drf_spectacular.utils import extend_schema, OpenApiResponse
+
+from apps.boardlists.models import BoardList
+from apps.organizations.models import (
+    MembershipStatus as OrganizationMembershipStatus,
+    OrganizationMembership,
+)
+from apps.tasks.models import Task, TaskAssignee
+from apps.tasks.serializers import (
+    TaskCreateSerializer,
+    TaskReadSerializer,
+    TaskUpdateSerializer,
+)
+from apps.tasks.services import (
+    create_task,
+    get_board_list_for_task_read,
+    update_task,
+    delete_task,
+)
+from apps.users.models import User
+from apps.workspaces.models import (
+    MembershipStatus as WorkspaceMembershipStatus,
+    WorkspaceMembership,
+)
+from common.authentication.jwt import CookieJWTAuthentication
+
+
+class TaskListCreateView(APIView):
+    permission_classes = [IsAuthenticated]
+    authentication_classes = [CookieJWTAuthentication]
+
+    def _get_task_with_assignees(self, task_id):
+        return (
+            Task.objects
+            .filter(pk=task_id)
+            .select_related(
+                "created_by",
+                "board_list__board__workspace__organization",
+            )
+            .prefetch_related(
+                Prefetch(
+                    "assignee_records",
+                    queryset=(
+                        TaskAssignee.objects
+                        .filter(unassigned_at__isnull=True)
+                        .select_related("user")
+                    ),
+                    to_attr="active_assignee_records",
+                )
+            )
+            .get()
+        )
+
+    @extend_schema(
+        operation_id="task_list",
+        summary="List tasks in a board list",
+        description=(
+            "Retrieve all non-deleted tasks belonging to the specified board list. "
+            "The actor must be an active member of both the parent organization "
+            "and workspace. Tasks are returned in position order. "
+            "Assignees with inactive organization or workspace memberships "
+            "are excluded from the response."
+        ),
+        responses={
+            200: TaskReadSerializer(many=True),
+            400: OpenApiResponse(
+                description="The board list or its parent resource is unavailable, "
+                "or the actor does not have the required membership.",
+            ),
+            401: OpenApiResponse(
+                description="Authentication credentials were not provided or are invalid.",
+            ),
+        },
+    )
+    def get(self, request, board_list_id):
+        try:
+            board_list = get_board_list_for_task_read(
+                board_list_id=board_list_id,
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        tasks = list(
+            Task.objects
+            .filter(board_list=board_list)
+            .select_related(
+                "created_by",
+                "board_list__board__workspace__organization",
+            )
+            .prefetch_related(
+                Prefetch(
+                    "assignee_records",
+                    queryset=(
+                        TaskAssignee.objects
+                        .filter(unassigned_at__isnull=True)
+                        .select_related("user")
+                    ),
+                    to_attr="active_assignee_records",
+                )
+            )
+            .order_by("position")
+        )
+
+        assigned_user_ids = {
+            assignment.user_id
+            for task in tasks
+            for assignment in task.active_assignee_records
+        }
+
+        active_assignee_user_ids = set()
+
+        if assigned_user_ids:
+            workspace = board_list.board.workspace
+            organization = workspace.organization
+
+            active_org_user_ids = set(
+                OrganizationMembership.objects.filter(
+                    organization=organization,
+                    user_id__in=assigned_user_ids,
+                    status=OrganizationMembershipStatus.ACTIVE,
+                ).values_list("user_id", flat=True)
+            )
+
+            active_workspace_user_ids = set(
+                WorkspaceMembership.objects.filter(
+                    workspace=workspace,
+                    user_id__in=assigned_user_ids,
+                    status=WorkspaceMembershipStatus.ACTIVE,
+                ).values_list("user_id", flat=True)
+            )
+
+            active_assignee_user_ids = (
+                active_org_user_ids & active_workspace_user_ids
+            )
+
+        serializer = TaskReadSerializer(
+            tasks,
+            many=True,
+            context={
+                "request": request,
+                "active_assignee_user_ids": active_assignee_user_ids,
+            },
+        )
+
+        return Response(serializer.data)
+
+    @extend_schema(
+        operation_id="task_create",
+        summary="Create a task",
+        description=(
+            "Create a task in the specified board list. "
+            "The actor must be an active member of the parent organization "
+            "and workspace. The board list and its parent resources must be active. "
+            "Tasks can be created with or without assignees. "
+            "Every assignee must have active organization and workspace memberships."
+        ),
+        request=TaskCreateSerializer,
+        responses={
+            201: TaskReadSerializer,
+            400: OpenApiResponse(
+                description=(
+                    "Invalid task data, invalid assignees, unavailable board list, "
+                    "or insufficient membership."
+                ),
+            ),
+            401: OpenApiResponse(
+                description="Authentication credentials were not provided or are invalid.",
+            ),
+        },
+    )
+    def post(self, request, board_list_id):
+        serializer = TaskCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        validated_data = serializer.validated_data
+        assignee_ids = validated_data.pop("assignee_ids", [])
+
+        assignees = User.objects.filter(pk__in=assignee_ids)
+
+        if assignees.count() != len(assignee_ids):
+            raise ValidationError({
+                "assignee_ids": "One or more users do not exist."
+            })
+
+        try:
+            task = create_task(
+                board_list=BoardList(pk=board_list_id),
+                created_by=request.user,
+                assignees=assignees,
+                **validated_data,
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        task = self._get_task_with_assignees(task.pk)
+
+        response_serializer = TaskReadSerializer(
+            task,
+            context={
+                "request": request,
+                "active_assignee_user_ids": set(assignee_ids),
+            },
+        )
+
+        return Response(
+            response_serializer.data,
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class TaskDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+    authentication_classes = [CookieJWTAuthentication]
+
+    def _load_task_for_response(self, task_id):
+        task = (
+            Task.objects
+            .filter(pk=task_id)
+            .select_related(
+                "created_by",
+                "board_list__board__workspace__organization",
+            )
+            .prefetch_related(
+                Prefetch(
+                    "assignee_records",
+                    queryset=(
+                        TaskAssignee.objects
+                        .filter(unassigned_at__isnull=True)
+                        .select_related("user")
+                    ),
+                    to_attr="active_assignee_records",
+                )
+            )
+            .first()
+        )
+
+        if task is None:
+            raise ValidationError("Task does not exist or is deleted.")
+
+        workspace = task.board_list.board.workspace
+        organization = workspace.organization
+
+        assigned_user_ids = {
+            assignment.user_id
+            for assignment in task.active_assignee_records
+        }
+
+        active_assignee_user_ids = set()
+
+        if assigned_user_ids:
+            active_org_user_ids = set(
+                OrganizationMembership.objects.filter(
+                    organization=organization,
+                    user_id__in=assigned_user_ids,
+                    status=OrganizationMembershipStatus.ACTIVE,
+                ).values_list("user_id", flat=True)
+            )
+
+            active_workspace_user_ids = set(
+                WorkspaceMembership.objects.filter(
+                    workspace=workspace,
+                    user_id__in=assigned_user_ids,
+                    status=WorkspaceMembershipStatus.ACTIVE,
+                ).values_list("user_id", flat=True)
+            )
+
+            active_assignee_user_ids = (
+                active_org_user_ids & active_workspace_user_ids
+            )
+
+        return task, active_assignee_user_ids
+
+    def _get_task_for_read(self, task_id, actor):
+        task = (
+            Task.objects
+            .filter(pk=task_id)
+            .select_related(
+                "created_by",
+                "board_list__board__workspace__organization",
+            )
+            .prefetch_related(
+                Prefetch(
+                    "assignee_records",
+                    queryset=(
+                        TaskAssignee.objects
+                        .filter(unassigned_at__isnull=True)
+                        .select_related("user")
+                    ),
+                    to_attr="active_assignee_records",
+                )
+            )
+            .first()
+        )
+
+        if task is None:
+            raise ValidationError("Task does not exist or is deleted.")
+
+        workspace = task.board_list.board.workspace
+        organization = workspace.organization
+
+        if (
+            task.board_list.deleted_at is not None
+            or task.board_list.board.deleted_at is not None
+            or workspace.deleted_at is not None
+            or organization.deleted_at is not None
+        ):
+            raise ValidationError("Task or its parent resource is unavailable.")
+
+        if not OrganizationMembership.objects.filter(
+            organization=organization,
+            user=actor,
+            status=OrganizationMembershipStatus.ACTIVE,
+        ).exists():
+            raise ValidationError("Active organization membership is required.")
+
+        if not WorkspaceMembership.objects.filter(
+            workspace=workspace,
+            user=actor,
+            status=WorkspaceMembershipStatus.ACTIVE,
+        ).exists():
+            raise ValidationError("Active workspace membership is required.")
+
+        assigned_user_ids = {
+            assignment.user_id
+            for assignment in task.active_assignee_records
+        }
+
+        active_assignee_user_ids = set()
+
+        if assigned_user_ids:
+            active_org_user_ids = set(
+                OrganizationMembership.objects.filter(
+                    organization=organization,
+                    user_id__in=assigned_user_ids,
+                    status=OrganizationMembershipStatus.ACTIVE,
+                ).values_list("user_id", flat=True)
+            )
+
+            active_workspace_user_ids = set(
+                WorkspaceMembership.objects.filter(
+                    workspace=workspace,
+                    user_id__in=assigned_user_ids,
+                    status=WorkspaceMembershipStatus.ACTIVE,
+                ).values_list("user_id", flat=True)
+            )
+
+            active_assignee_user_ids = (
+                active_org_user_ids & active_workspace_user_ids
+            )
+
+        return task, active_assignee_user_ids
+
+    @extend_schema(
+        operation_id="task_retrieve",
+        summary="Retrieve a task",
+        description=(
+            "Retrieve a non-deleted task. The actor must have active "
+            "memberships in the parent organization and workspace. "
+            "Only assignees with active memberships are included."
+        ),
+        responses={
+            200: TaskReadSerializer,
+            400: OpenApiResponse(
+                description="Task unavailable or required membership is inactive."
+            ),
+            401: OpenApiResponse(
+                description="Authentication credentials were not provided or are invalid."
+            ),
+        },
+    )
+    def get(self, request, task_id):
+        task, active_assignee_user_ids = self._get_task_for_read(
+            task_id=task_id,
+            actor=request.user,
+        )
+
+        serializer = TaskReadSerializer(
+            task,
+            context={
+                "request": request,
+                "active_assignee_user_ids": active_assignee_user_ids,
+            },
+        )
+
+        return Response(serializer.data)
+
+    @extend_schema(
+        operation_id="task_update",
+        summary="Update a task",
+        description=(
+            "Partially update a task. Workspace OWNER and ADMIN can update "
+            "all tasks. Workspace MEMBER can update only tasks they created."
+        ),
+        request=TaskUpdateSerializer,
+        responses={
+            200: TaskReadSerializer,
+            400: OpenApiResponse(description="Invalid data or insufficient permissions."),
+            401: OpenApiResponse(
+                description="Authentication credentials were not provided or are invalid."
+            ),
+        },
+    )
+    def patch(self, request, task_id):
+        serializer = TaskUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            task = update_task(
+                task=Task(pk=task_id),
+                actor=request.user,
+                **serializer.validated_data,
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        task, active_assignee_user_ids = self._load_task_for_response(
+            task_id=task.pk,
+        )
+
+        response_serializer = TaskReadSerializer(
+            task,
+            context={
+                "request": request,
+                "active_assignee_user_ids": active_assignee_user_ids,
+            },
+        )
+
+        return Response(response_serializer.data)
+
+    @extend_schema(
+        operation_id="task_delete",
+        summary="Delete a task",
+        description=(
+            "Soft-delete a task. Workspace OWNER and ADMIN can delete "
+            "all tasks. Workspace MEMBER can delete only tasks they created."
+        ),
+        request=None,
+        responses={
+            204: OpenApiResponse(description="Task successfully deleted."),
+            400: OpenApiResponse(description="Task unavailable or insufficient permissions."),
+            401: OpenApiResponse(
+                description="Authentication credentials were not provided or are invalid."
+            ),
+        },
+    )
+    def delete(self, request, task_id):
+        try:
+            delete_task(
+                task=Task(pk=task_id),
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        return Response(status=status.HTTP_204_NO_CONTENT)

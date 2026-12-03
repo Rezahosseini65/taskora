@@ -16,7 +16,10 @@ from apps.workspaces.models import (
     WorkspaceMembership,
     WorkspaceRole,
 )
-
+from apps.tasks.cache import (
+    invalidate_task_list,
+    invalidate_task_change,
+)
 from .models import Task, TaskAssignee
 
 _UNSET = object()
@@ -293,6 +296,8 @@ def create_task(
 
         assigned_users.add(user.pk)
 
+    invalidate_task_list(board_list_id=board_list.pk)
+
     return task
 
 
@@ -317,6 +322,8 @@ def update_task(
         raise ValidationError("Task does not exist or is deleted.")
 
     _, _, workspace = _get_active_board_list(task.board_list_id)
+
+    board_list_id = task.board_list_id
 
     _require_task_editor(
         workspace=workspace,
@@ -344,8 +351,16 @@ def update_task(
     if not fields_to_update:
         return task
 
-    task.full_clean()
+    task.full_clean(
+        exclude=["board_list", "created_by"],
+        validate_unique=False,
+    )
     task.save(update_fields=[*fields_to_update, "updated_at"])
+
+    invalidate_task_change(
+        task_id=task.pk,
+        board_list_ids=[board_list_id],
+    )
 
     return task
 
@@ -373,8 +388,10 @@ def move_task(
     if task is None:
         raise ValidationError("Task does not exist or is deleted.")
 
+    source_board_list_id = task.board_list_id
+
     source_board_list, source_board, workspace = (
-        _get_active_board_list(task.board_list_id)
+        _get_active_board_list(source_board_list_id)
     )
 
     target_board_list, target_board, target_workspace = (
@@ -401,6 +418,7 @@ def move_task(
         ).order_by("position", "pk")
     )
 
+    # Move within the same BoardList.
     if source_board_list.pk == target_board_list.pk:
         if position > len(source_tasks):
             raise ValidationError(
@@ -416,8 +434,15 @@ def move_task(
         )
 
         task.refresh_from_db()
+
+        invalidate_task_change(
+            task_id=task.pk,
+            board_list_ids=[source_board_list_id],
+        )
+
         return task
 
+    # Move between two BoardLists.
     target_tasks = list(
         Task.objects.filter(
             board_list=target_board_list,
@@ -439,9 +464,15 @@ def move_task(
 
     task.board_list = target_board_list
     task.position = max_target_position + 1
-    task.save(update_fields=["board_list", "position", "updated_at"])
+    task.save(
+        update_fields=[
+            "board_list",
+            "position",
+            "updated_at",
+        ]
+    )
 
-    # Reorder source list.
+    # Reorder the source BoardList.
     source_tasks.remove(task)
 
     _resequence_active_tasks(
@@ -449,7 +480,7 @@ def move_task(
         ordered_tasks=source_tasks,
     )
 
-    # Insert task at the requested target position.
+    # Insert the task at the requested target position.
     target_tasks.insert(position - 1, task)
 
     _resequence_active_tasks(
@@ -458,7 +489,17 @@ def move_task(
     )
 
     task.refresh_from_db()
+
+    invalidate_task_change(
+        task_id=task.pk,
+        board_list_ids=[
+            source_board_list_id,
+            target_board_list.pk,
+        ],
+    )
+
     return task
+
 
 
 @transaction.atomic
@@ -485,6 +526,11 @@ def delete_task(*, task, actor):
 
     task.deleted_at = timezone.now()
     task.save(update_fields=["deleted_at", "updated_at"])
+
+    invalidate_task_change(
+        task_id=task.pk,
+        board_list_ids=[board_list.pk],
+    )
 
     return task
 
@@ -514,6 +560,11 @@ def restore_task(*, task, actor):
     task.deleted_at = None
     task.full_clean()
     task.save(update_fields=["deleted_at", "updated_at"])
+
+    invalidate_task_change(
+        task_id=task.pk,
+        board_list_ids=[board_list.pk],
+    )
 
     return task
 
@@ -554,11 +605,18 @@ def assign_task(*, task, user, actor):
     if active_assignment:
         raise ValidationError("User is already assigned to this task.")
 
-    return TaskAssignee.objects.create(
+    assignment = TaskAssignee.objects.create(
         task=task,
         user=user,
         assigned_by=actor,
     )
+
+    invalidate_task_change(
+        task_id=task.pk,
+        board_list_ids=[board_list.pk],
+    )
+
+    return assignment
 
 
 @transaction.atomic
@@ -600,4 +658,62 @@ def unassign_task(*, task, user, actor):
     assignment.unassigned_at = timezone.now()
     assignment.save(update_fields=["unassigned_at"])
 
+    invalidate_task_change(
+        task_id=task.pk,
+        board_list_ids=[board_list.pk],
+    )
+
     return assignment
+
+
+def get_board_list_for_task_read(*, board_list_id, actor):
+    board_list = (
+        BoardList.objects
+        .select_related("board__workspace__organization")
+        .filter(pk=board_list_id)
+        .first()
+    )
+
+    if board_list is None:
+        raise ValidationError(
+            "Board list does not exist or is deleted."
+        )
+
+    board = board_list.board
+    workspace = board.workspace
+    organization = workspace.organization
+
+    if board.deleted_at is not None:
+        raise ValidationError("Board does not exist or is deleted.")
+
+    if workspace.deleted_at is not None:
+        raise ValidationError("Workspace does not exist or is deleted.")
+
+    if organization.deleted_at is not None:
+        raise ValidationError(
+            "Parent organization does not exist or is deleted."
+        )
+
+    organization_membership = OrganizationMembership.objects.filter(
+        organization=organization,
+        user=actor,
+        status=OrganizationMembershipStatus.ACTIVE,
+    ).first()
+
+    if organization_membership is None:
+        raise ValidationError(
+            "You must be an active member of the parent organization."
+        )
+
+    workspace_membership = WorkspaceMembership.objects.filter(
+        workspace=workspace,
+        user=actor,
+        status=MembershipStatus.ACTIVE,
+    ).first()
+
+    if workspace_membership is None:
+        raise ValidationError(
+            "You must be an active member of this workspace."
+        )
+
+    return board_list

@@ -11,6 +11,9 @@ urlpatterns = [
 
     # User App
     path("api/users/", include("apps.users.urls")),
+
+    # Task App
+    path("api/tasks/", include("apps.tasks.urls")),
 ]
 
 # Development-only URLs

@@ -4,29 +4,37 @@ from django.core.exceptions import ValidationError
 from django.test import TestCase
 from django.utils import timezone
 
-from apps.organizations.models import MembershipPolicy
+from apps.organizations.models import (
+    MembershipPolicy,
+    MembershipStatus as OrganizationMembershipStatus,
+    OrganizationMembership,
+)
 from apps.organizations.services import (
     create_organization,
     join_organization,
+)
+from apps.workspaces.models import (
+    MembershipStatus,
+    WorkspaceMembership,
 )
 from apps.workspaces.services import (
     create_workspace,
     join_workspace,
 )
-from apps.workspaces.models import MembershipStatus, WorkspaceMembership
-from apps.tasks.models import TaskAssignee
 from apps.boards.services import create_board
 from apps.tasks.models import Task, TaskAssignee
 from apps.tasks.services import (
-    create_task,
-    update_task,
-    move_task,
-    delete_task,
-    restore_task,
     assign_task,
+    create_task,
+    delete_task,
+    get_board_list_for_task_read,
+    move_task,
+    restore_task,
     unassign_task,
+    update_task,
 )
 from apps.users.models import User
+from common.cache.services import build_versioned_cache_key
 
 
 class CreateTaskServiceTests(TestCase):
@@ -36,7 +44,6 @@ class CreateTaskServiceTests(TestCase):
             email="task-owner@example.com",
             password="TestPassword123!",
         )
-
         cls.assignee = User.objects.create_user(
             email="task-assignee@example.com",
             password="TestPassword123!",
@@ -47,7 +54,6 @@ class CreateTaskServiceTests(TestCase):
             created_by=cls.owner,
             membership_policy=MembershipPolicy.PUBLIC,
         )
-
         cls.workspace = create_workspace(
             organization=cls.organization,
             name="Task Test Workspace",
@@ -59,7 +65,6 @@ class CreateTaskServiceTests(TestCase):
             organization=cls.organization,
             user=cls.assignee,
         )
-
         join_workspace(
             workspace=cls.workspace,
             user=cls.assignee,
@@ -71,7 +76,6 @@ class CreateTaskServiceTests(TestCase):
             name=f"Board {self._testMethodName}",
             created_by=self.owner,
         )
-
         self.board_list = self.board.lists.get(position=1)
 
     def test_create_task_without_assignees(self):
@@ -136,6 +140,50 @@ class CreateTaskServiceTests(TestCase):
         self.assertEqual(Task.objects.count(), 0)
         self.assertEqual(TaskAssignee.objects.count(), 0)
 
+    def test_create_task_invalidates_board_list_cache(self):
+        cache_kwargs = {
+            "app": "tasks",
+            "resource": "list",
+            "scope": "board-list",
+            "scope_id": str(self.board_list.pk),
+        }
+        old_key = build_versioned_cache_key(**cache_kwargs)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            create_task(
+                board_list=self.board_list,
+                title="Prepare project plan",
+                created_by=self.owner,
+            )
+
+        new_key = build_versioned_cache_key(**cache_kwargs)
+
+        self.assertNotEqual(old_key, new_key)
+
+    def test_failed_task_creation_does_not_invalidate_cache(self):
+        cache_kwargs = {
+            "app": "tasks",
+            "resource": "list",
+            "scope": "board-list",
+            "scope_id": str(self.board_list.pk),
+        }
+        old_key = build_versioned_cache_key(**cache_kwargs)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            with self.assertRaises(ValidationError):
+                create_task(
+                    board_list=self.board_list,
+                    title="Invalid task",
+                    created_by=self.owner,
+                    start_date=timezone.localdate(),
+                    due_date=timezone.localdate() - timedelta(days=1),
+                )
+
+        new_key = build_versioned_cache_key(**cache_kwargs)
+
+        self.assertEqual(old_key, new_key)
+        self.assertEqual(Task.objects.count(), 0)
+
 
 class UpdateTaskServiceTests(TestCase):
     @classmethod
@@ -154,7 +202,6 @@ class UpdateTaskServiceTests(TestCase):
             created_by=cls.owner,
             membership_policy=MembershipPolicy.PUBLIC,
         )
-
         cls.workspace = create_workspace(
             organization=cls.organization,
             name="Update Test Workspace",
@@ -333,10 +380,7 @@ class UpdateTaskServiceTests(TestCase):
 
         task.refresh_from_db()
 
-        self.assertEqual(
-            task.start_date,
-            timezone.localdate(),
-        )
+        self.assertEqual(task.start_date, timezone.localdate())
 
     def test_update_rejects_due_date_without_start_date(self):
         task = self.create_test_task()
@@ -423,9 +467,7 @@ class UpdateTaskServiceTests(TestCase):
     # --------------------------------------------------
 
     def test_member_can_update_own_task(self):
-        task = self.create_test_task(
-            created_by=self.member,
-        )
+        task = self.create_test_task(created_by=self.member)
 
         update_task(
             task=task,
@@ -452,9 +494,7 @@ class UpdateTaskServiceTests(TestCase):
         self.assertEqual(task.title, "Original task")
 
     def test_workspace_owner_can_update_member_task(self):
-        task = self.create_test_task(
-            created_by=self.member,
-        )
+        task = self.create_test_task(created_by=self.member)
 
         update_task(
             task=task,
@@ -535,6 +575,10 @@ class UpdateTaskServiceTests(TestCase):
                 title="Updated title",
             )
 
+    # --------------------------------------------------
+    # Task movement
+    # --------------------------------------------------
+
     def test_move_task_within_same_list(self):
         task_a = self.create_test_task(title="Task A")
         task_b = self.create_test_task(title="Task B")
@@ -602,7 +646,6 @@ class UpdateTaskServiceTests(TestCase):
             created_by=self.owner,
             assignees=[self.member],
         )
-
         target_list = self.board.lists.get(position=2)
 
         moved_task = move_task(
@@ -626,7 +669,6 @@ class UpdateTaskServiceTests(TestCase):
             title="Owner task",
             created_by=self.owner,
         )
-
         target_list = self.board.lists.get(position=2)
 
         with self.assertRaises(ValidationError):
@@ -675,6 +717,130 @@ class UpdateTaskServiceTests(TestCase):
         self.assertEqual(deleted_task.position, 2)
         self.assertEqual(task_a.position, 3)
 
+    # --------------------------------------------------
+    # Task movement cache invalidation
+    # --------------------------------------------------
+
+    def test_move_task_within_list_invalidates_task_and_list_cache(self):
+        task_a = self.create_test_task(title="Task A")
+        self.create_test_task(title="Task B")
+
+        task_kwargs = {
+            "app": "tasks",
+            "resource": "detail",
+            "scope": "task",
+            "scope_id": str(task_a.pk),
+        }
+        list_kwargs = {
+            "app": "tasks",
+            "resource": "list",
+            "scope": "board-list",
+            "scope_id": str(self.board_list.pk),
+        }
+
+        old_task_key = build_versioned_cache_key(**task_kwargs)
+        old_list_key = build_versioned_cache_key(**list_kwargs)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            move_task(
+                task=task_a,
+                actor=self.owner,
+                target_board_list=self.board_list,
+                position=2,
+            )
+
+        new_task_key = build_versioned_cache_key(**task_kwargs)
+        new_list_key = build_versioned_cache_key(**list_kwargs)
+
+        self.assertNotEqual(old_task_key, new_task_key)
+        self.assertNotEqual(old_list_key, new_list_key)
+
+    def test_move_task_between_lists_invalidates_all_related_caches(self):
+        task = self.create_test_task(title="Task A")
+        source_list = self.board_list
+        target_list = self.board.lists.get(position=2)
+
+        task_kwargs = {
+            "app": "tasks",
+            "resource": "detail",
+            "scope": "task",
+            "scope_id": str(task.pk),
+        }
+        source_kwargs = {
+            "app": "tasks",
+            "resource": "list",
+            "scope": "board-list",
+            "scope_id": str(source_list.pk),
+        }
+        target_kwargs = {
+            "app": "tasks",
+            "resource": "list",
+            "scope": "board-list",
+            "scope_id": str(target_list.pk),
+        }
+
+        old_task_key = build_versioned_cache_key(**task_kwargs)
+        old_source_key = build_versioned_cache_key(**source_kwargs)
+        old_target_key = build_versioned_cache_key(**target_kwargs)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            move_task(
+                task=task,
+                actor=self.owner,
+                target_board_list=target_list,
+                position=1,
+            )
+
+        new_task_key = build_versioned_cache_key(**task_kwargs)
+        new_source_key = build_versioned_cache_key(**source_kwargs)
+        new_target_key = build_versioned_cache_key(**target_kwargs)
+
+        self.assertNotEqual(old_task_key, new_task_key)
+        self.assertNotEqual(old_source_key, new_source_key)
+        self.assertNotEqual(old_target_key, new_target_key)
+
+    def test_failed_move_does_not_invalidate_cache(self):
+        task = self.create_test_task(title="Task A")
+        target_list = self.board.lists.get(position=2)
+
+        target_list.is_archived = True
+        target_list.save(update_fields=["is_archived"])
+
+        task_kwargs = {
+            "app": "tasks",
+            "resource": "detail",
+            "scope": "task",
+            "scope_id": str(task.pk),
+        }
+        source_kwargs = {
+            "app": "tasks",
+            "resource": "list",
+            "scope": "board-list",
+            "scope_id": str(self.board_list.pk),
+        }
+
+        old_task_key = build_versioned_cache_key(**task_kwargs)
+        old_source_key = build_versioned_cache_key(**source_kwargs)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            with self.assertRaises(ValidationError):
+                move_task(
+                    task=task,
+                    actor=self.owner,
+                    target_board_list=target_list,
+                    position=1,
+                )
+
+        new_task_key = build_versioned_cache_key(**task_kwargs)
+        new_source_key = build_versioned_cache_key(**source_kwargs)
+
+        self.assertEqual(old_task_key, new_task_key)
+        self.assertEqual(old_source_key, new_source_key)
+
+    # --------------------------------------------------
+    # Task deletion and restoration
+    # --------------------------------------------------
+
     def test_owner_can_delete_task(self):
         task = self.create_test_task(title="Task to delete")
 
@@ -684,12 +850,8 @@ class UpdateTaskServiceTests(TestCase):
         )
 
         self.assertIsNotNone(deleted_task.deleted_at)
-        self.assertFalse(
-            Task.objects.filter(pk=task.pk).exists()
-        )
-        self.assertTrue(
-            Task.all_objects.filter(pk=task.pk).exists()
-        )
+        self.assertFalse(Task.objects.filter(pk=task.pk).exists())
+        self.assertTrue(Task.all_objects.filter(pk=task.pk).exists())
 
     def test_member_can_delete_own_task(self):
         task = create_task(
@@ -717,15 +879,24 @@ class UpdateTaskServiceTests(TestCase):
     def test_cannot_delete_already_deleted_task(self):
         task = self.create_test_task(title="Deleted task")
 
-        delete_task(task=task, actor=self.owner)
+        delete_task(
+            task=task,
+            actor=self.owner,
+        )
 
         with self.assertRaises(ValidationError):
-            delete_task(task=task, actor=self.owner)
+            delete_task(
+                task=task,
+                actor=self.owner,
+            )
 
     def test_owner_can_restore_deleted_task(self):
         task = self.create_test_task(title="Task to restore")
 
-        delete_task(task=task, actor=self.owner)
+        delete_task(
+            task=task,
+            actor=self.owner,
+        )
 
         restored_task = restore_task(
             task=task,
@@ -733,9 +904,7 @@ class UpdateTaskServiceTests(TestCase):
         )
 
         self.assertIsNone(restored_task.deleted_at)
-        self.assertTrue(
-            Task.objects.filter(pk=task.pk).exists()
-        )
+        self.assertTrue(Task.objects.filter(pk=task.pk).exists())
 
     def test_member_can_restore_own_task(self):
         task = create_task(
@@ -744,7 +913,10 @@ class UpdateTaskServiceTests(TestCase):
             created_by=self.member,
         )
 
-        delete_task(task=task, actor=self.member)
+        delete_task(
+            task=task,
+            actor=self.member,
+        )
 
         restored_task = restore_task(
             task=task,
@@ -756,7 +928,10 @@ class UpdateTaskServiceTests(TestCase):
     def test_member_cannot_restore_another_users_task(self):
         task = self.create_test_task(title="Owner task")
 
-        delete_task(task=task, actor=self.owner)
+        delete_task(
+            task=task,
+            actor=self.owner,
+        )
 
         with self.assertRaises(ValidationError):
             restore_task(
@@ -776,10 +951,12 @@ class UpdateTaskServiceTests(TestCase):
     def test_restore_preserves_task_position(self):
         task_a = self.create_test_task(title="Task A")
         task_b = self.create_test_task(title="Task B")
-
         original_position = task_b.position
 
-        delete_task(task=task_b, actor=self.owner)
+        delete_task(
+            task=task_b,
+            actor=self.owner,
+        )
 
         restored_task = restore_task(
             task=task_b,
@@ -791,6 +968,10 @@ class UpdateTaskServiceTests(TestCase):
         task_a.refresh_from_db()
         self.assertEqual(task_a.position, 1)
 
+    # --------------------------------------------------
+    # Assignee management
+    # --------------------------------------------------
+
     def test_delete_preserves_assignee_history(self):
         task = create_task(
             board_list=self.board_list,
@@ -799,7 +980,10 @@ class UpdateTaskServiceTests(TestCase):
             assignees=[self.member],
         )
 
-        delete_task(task=task, actor=self.owner)
+        delete_task(
+            task=task,
+            actor=self.owner,
+        )
 
         self.assertTrue(
             TaskAssignee.objects.filter(
@@ -902,7 +1086,6 @@ class UpdateTaskServiceTests(TestCase):
         )
 
         self.assertNotEqual(first_assignment.pk, second_assignment.pk)
-
         self.assertEqual(
             TaskAssignee.objects.filter(
                 task=task,
@@ -993,3 +1176,303 @@ class UpdateTaskServiceTests(TestCase):
 
         self.assertIsNotNone(assignment.unassigned_at)
         self.assertEqual(assignment.assigned_by, self.owner)
+
+    # --------------------------------------------------
+    # Update cache invalidation
+    # --------------------------------------------------
+
+    def test_update_task_invalidates_task_and_list_cache(self):
+        task = self.create_test_task()
+
+        task_kwargs = {
+            "app": "tasks",
+            "resource": "detail",
+            "scope": "task",
+            "scope_id": str(task.pk),
+        }
+        list_kwargs = {
+            "app": "tasks",
+            "resource": "list",
+            "scope": "board-list",
+            "scope_id": str(task.board_list_id),
+        }
+
+        old_task_key = build_versioned_cache_key(**task_kwargs)
+        old_list_key = build_versioned_cache_key(**list_kwargs)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            update_task(
+                task=task,
+                actor=self.owner,
+                title="Updated task title",
+            )
+
+        new_task_key = build_versioned_cache_key(**task_kwargs)
+        new_list_key = build_versioned_cache_key(**list_kwargs)
+
+        self.assertNotEqual(old_task_key, new_task_key)
+        self.assertNotEqual(old_list_key, new_list_key)
+
+    def test_delete_task_invalidates_task_and_list_cache(self):
+        task = self.create_test_task()
+
+        task_kwargs = {
+            "app": "tasks",
+            "resource": "detail",
+            "scope": "task",
+            "scope_id": str(task.pk),
+        }
+        list_kwargs = {
+            "app": "tasks",
+            "resource": "list",
+            "scope": "board-list",
+            "scope_id": str(task.board_list_id),
+        }
+
+        old_task_key = build_versioned_cache_key(**task_kwargs)
+        old_list_key = build_versioned_cache_key(**list_kwargs)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            delete_task(task=task, actor=self.owner)
+
+        new_task_key = build_versioned_cache_key(**task_kwargs)
+        new_list_key = build_versioned_cache_key(**list_kwargs)
+
+        self.assertNotEqual(old_task_key, new_task_key)
+        self.assertNotEqual(old_list_key, new_list_key)
+
+
+    def test_restore_task_invalidates_task_and_list_cache(self):
+        task = self.create_test_task()
+        delete_task(task=task, actor=self.owner)
+
+        task_kwargs = {
+            "app": "tasks",
+            "resource": "detail",
+            "scope": "task",
+            "scope_id": str(task.pk),
+        }
+        list_kwargs = {
+            "app": "tasks",
+            "resource": "list",
+            "scope": "board-list",
+            "scope_id": str(task.board_list_id),
+        }
+
+        old_task_key = build_versioned_cache_key(**task_kwargs)
+        old_list_key = build_versioned_cache_key(**list_kwargs)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            restore_task(task=task, actor=self.owner)
+
+        new_task_key = build_versioned_cache_key(**task_kwargs)
+        new_list_key = build_versioned_cache_key(**list_kwargs)
+
+        self.assertNotEqual(old_task_key, new_task_key)
+        self.assertNotEqual(old_list_key, new_list_key)
+
+
+    def test_assign_task_invalidates_task_and_list_cache(self):
+        task = self.create_test_task()
+
+        task_kwargs = {
+            "app": "tasks",
+            "resource": "detail",
+            "scope": "task",
+            "scope_id": str(task.pk),
+        }
+        list_kwargs = {
+            "app": "tasks",
+            "resource": "list",
+            "scope": "board-list",
+            "scope_id": str(task.board_list_id),
+        }
+
+        old_task_key = build_versioned_cache_key(**task_kwargs)
+        old_list_key = build_versioned_cache_key(**list_kwargs)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            assign_task(
+                task=task,
+                user=self.member,
+                actor=self.owner,
+            )
+
+        new_task_key = build_versioned_cache_key(**task_kwargs)
+        new_list_key = build_versioned_cache_key(**list_kwargs)
+
+        self.assertNotEqual(old_task_key, new_task_key)
+        self.assertNotEqual(old_list_key, new_list_key)
+
+
+    def test_unassign_task_invalidates_task_and_list_cache(self):
+        task = self.create_test_task()
+
+        assign_task(
+            task=task,
+            user=self.member,
+            actor=self.owner,
+        )
+
+        task_kwargs = {
+            "app": "tasks",
+            "resource": "detail",
+            "scope": "task",
+            "scope_id": str(task.pk),
+        }
+        list_kwargs = {
+            "app": "tasks",
+            "resource": "list",
+            "scope": "board-list",
+            "scope_id": str(task.board_list_id),
+        }
+
+        old_task_key = build_versioned_cache_key(**task_kwargs)
+        old_list_key = build_versioned_cache_key(**list_kwargs)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            unassign_task(
+                task=task,
+                user=self.member,
+                actor=self.owner,
+            )
+
+        new_task_key = build_versioned_cache_key(**task_kwargs)
+        new_list_key = build_versioned_cache_key(**list_kwargs)
+
+        self.assertNotEqual(old_task_key, new_task_key)
+        self.assertNotEqual(old_list_key, new_list_key)
+
+class GetBoardListForTaskReadTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = User.objects.create_user(
+            email="read-owner@example.com",
+            password="TestPassword123!",
+        )
+        cls.member = User.objects.create_user(
+            email="read-member@example.com",
+            password="TestPassword123!",
+        )
+
+        cls.organization = create_organization(
+            name="Read Test Organization",
+            created_by=cls.owner,
+            membership_policy=MembershipPolicy.PUBLIC,
+        )
+        cls.workspace = create_workspace(
+            organization=cls.organization,
+            name="Read Test Workspace",
+            created_by=cls.owner,
+            membership_policy=MembershipPolicy.PUBLIC,
+        )
+
+        join_organization(
+            organization=cls.organization,
+            user=cls.member,
+        )
+        join_workspace(
+            workspace=cls.workspace,
+            user=cls.member,
+        )
+
+    def setUp(self):
+        self.board = create_board(
+            workspace=self.workspace,
+            name=f"Board {self._testMethodName}",
+            created_by=self.owner,
+        )
+        self.board_list = self.board.lists.get(position=1)
+
+    def test_active_member_can_read_board_list(self):
+        result = get_board_list_for_task_read(
+            board_list_id=self.board_list.pk,
+            actor=self.member,
+        )
+
+        self.assertEqual(result, self.board_list)
+
+    def test_archived_board_list_can_be_read(self):
+        type(self.board_list).objects.filter(
+            pk=self.board_list.pk,
+        ).update(is_archived=True)
+
+        result = get_board_list_for_task_read(
+            board_list_id=self.board_list.pk,
+            actor=self.member,
+        )
+
+        self.assertEqual(result.pk, self.board_list.pk)
+
+    def test_archived_board_can_be_read(self):
+        type(self.board).objects.filter(
+            pk=self.board.pk,
+        ).update(is_archived=True)
+
+        result = get_board_list_for_task_read(
+            board_list_id=self.board_list.pk,
+            actor=self.member,
+        )
+
+        self.assertEqual(result.pk, self.board_list.pk)
+
+    def test_inactive_organization_membership_is_rejected(self):
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.member,
+        ).update(status=OrganizationMembershipStatus.SUSPENDED)
+
+        with self.assertRaises(ValidationError):
+            get_board_list_for_task_read(
+                board_list_id=self.board_list.pk,
+                actor=self.member,
+            )
+
+    def test_inactive_workspace_membership_is_rejected(self):
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=self.member,
+        ).update(status=MembershipStatus.SUSPENDED)
+
+        with self.assertRaises(ValidationError):
+            get_board_list_for_task_read(
+                board_list_id=self.board_list.pk,
+                actor=self.member,
+            )
+
+    def test_deleted_board_is_rejected(self):
+        self.board.deleted_at = timezone.now()
+        self.board.save(update_fields=["deleted_at"])
+
+        with self.assertRaises(ValidationError):
+            get_board_list_for_task_read(
+                board_list_id=self.board_list.pk,
+                actor=self.member,
+            )
+
+    def test_deleted_workspace_is_rejected(self):
+        self.workspace.deleted_at = timezone.now()
+        self.workspace.save(update_fields=["deleted_at"])
+
+        with self.assertRaises(ValidationError):
+            get_board_list_for_task_read(
+                board_list_id=self.board_list.pk,
+                actor=self.member,
+            )
+
+    def test_deleted_organization_is_rejected(self):
+        self.organization.deleted_at = timezone.now()
+        self.organization.save(update_fields=["deleted_at"])
+
+        with self.assertRaises(ValidationError):
+            get_board_list_for_task_read(
+                board_list_id=self.board_list.pk,
+                actor=self.member,
+            )
+
+    def test_nonexistent_board_list_is_rejected(self):
+        with self.assertRaises(ValidationError):
+            get_board_list_for_task_read(
+                board_list_id="00000000-0000-0000-0000-000000000000",
+                actor=self.member,
+            )

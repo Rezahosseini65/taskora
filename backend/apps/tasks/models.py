@@ -162,6 +162,13 @@ class Task(models.Model):
                 "title": _("Task title cannot be empty.")
             })
 
+        if self.due_date and not self.start_date:
+            raise ValidationError({
+                "start_date": _(
+                    "Start date is required when due date is set."
+                )
+            })
+
         if (
             self.start_date
             and self.due_date
