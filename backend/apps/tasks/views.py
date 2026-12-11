@@ -19,12 +19,14 @@ from apps.tasks.serializers import (
     TaskCreateSerializer,
     TaskReadSerializer,
     TaskUpdateSerializer,
+    TaskMoveSerializer,
 )
 from apps.tasks.services import (
     create_task,
     get_board_list_for_task_read,
     update_task,
     delete_task,
+    move_task,
 )
 from apps.users.models import User
 from apps.workspaces.models import (
@@ -514,3 +516,58 @@ class TaskDetailView(APIView):
             raise ValidationError(exc.messages) from exc
 
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+
+class TaskMoveView(APIView):
+    permission_classes = [IsAuthenticated]
+    authentication_classes = [CookieJWTAuthentication]
+
+    @extend_schema(
+        operation_id="task_move",
+        summary="Move a task",
+        description=(
+            "Move a task to another position in the same board, "
+            "either within its current list or to another list. "
+            "The actor must have permission to edit the task."
+        ),
+        request=TaskMoveSerializer,
+        responses={
+            200: TaskReadSerializer,
+            400: OpenApiResponse(
+                description="Invalid target list, position, or insufficient permissions."
+            ),
+            401: OpenApiResponse(
+                description="Authentication credentials were not provided or are invalid."
+            ),
+        },
+    )
+    def post(self, request, task_id):
+        serializer = TaskMoveSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            task = move_task(
+                task=Task(pk=task_id),
+                actor=request.user,
+                target_board_list=BoardList(
+                    pk=serializer.validated_data["target_board_list_id"]
+                ),
+                position=serializer.validated_data["position"],
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        task, active_assignee_user_ids = TaskDetailView()._load_task_for_response(
+            task_id=task.pk,
+        )
+
+        response_serializer = TaskReadSerializer(
+            task,
+            context={
+                "request": request,
+                "active_assignee_user_ids": active_assignee_user_ids,
+            },
+        )
+
+        return Response(response_serializer.data)

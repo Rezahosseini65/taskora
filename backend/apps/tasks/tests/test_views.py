@@ -5,21 +5,28 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
+from apps.boardlists.services import create_board_list
+from apps.boards.services import create_board
 from apps.organizations.models import (
     MembershipPolicy,
     MembershipStatus as OrganizationMembershipStatus,
     OrganizationMembership,
 )
-from apps.organizations.services import create_organization, join_organization
-from apps.workspaces.services import create_workspace, join_workspace
+from apps.organizations.services import (
+    create_organization,
+    join_organization,
+)
+from apps.tasks.models import Task
+from apps.tasks.services import create_task
+from apps.users.models import User
 from apps.workspaces.models import (
     MembershipStatus as WorkspaceMembershipStatus,
     WorkspaceMembership,
 )
-from apps.boards.services import create_board
-from apps.tasks.models import Task
-from apps.tasks.services import create_task
-from apps.users.models import User
+from apps.workspaces.services import (
+    create_workspace,
+    join_workspace,
+)
 
 
 class TaskListCreateViewTests(APITestCase):
@@ -570,5 +577,210 @@ class TaskDetailViewTests(APITestCase):
         self.client.force_authenticate(user=None)
 
         response = self.client.delete(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+
+class TaskMoveViewTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = User.objects.create_user(
+            email="task-move-owner@example.com",
+            password="TestPassword123!",
+        )
+        cls.member = User.objects.create_user(
+            email="task-move-member@example.com",
+            password="TestPassword123!",
+        )
+
+        cls.organization = create_organization(
+            name="Task Move Organization",
+            created_by=cls.owner,
+            membership_policy=MembershipPolicy.PUBLIC,
+        )
+
+        cls.workspace = create_workspace(
+            organization=cls.organization,
+            name="Task Move Workspace",
+            created_by=cls.owner,
+            membership_policy=MembershipPolicy.PUBLIC,
+        )
+
+        join_organization(
+            organization=cls.organization,
+            user=cls.member,
+        )
+        join_workspace(
+            workspace=cls.workspace,
+            user=cls.member,
+        )
+
+    def setUp(self):
+        self.board = create_board(
+            workspace=self.workspace,
+            name=f"Board {self._testMethodName}",
+            created_by=self.owner,
+        )
+
+        self.source_list = self.board.lists.get(position=1)
+
+        self.target_list = create_board_list(
+            board=self.board,
+            actor=self.owner,
+            name="Target list",
+        )
+
+        self.task = create_task(
+            board_list=self.source_list,
+            title="Task to move",
+            created_by=self.member,
+        )
+
+        self.url = f"/api/tasks/{self.task.pk}/move/"
+
+        self.client.force_authenticate(user=self.member)
+
+    def test_member_can_move_task_to_another_list(self):
+        response = self.client.post(
+            self.url,
+            {
+                "target_board_list_id": str(self.target_list.pk),
+                "position": 1,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data["board_list"],
+            str(self.target_list.pk),
+        )
+        self.assertEqual(response.data["position"], 1)
+
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.board_list, self.target_list)
+
+    def test_member_can_reorder_task_within_same_list(self):
+        second_task = create_task(
+            board_list=self.source_list,
+            title="Second task",
+            created_by=self.member,
+        )
+        third_task = create_task(
+            board_list=self.source_list,
+            title="Third task",
+            created_by=self.member,
+        )
+
+        response = self.client.post(
+            self.url,
+            {
+                "target_board_list_id": str(self.source_list.pk),
+                "position": 3,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["position"], 3)
+
+        self.task.refresh_from_db()
+        second_task.refresh_from_db()
+        third_task.refresh_from_db()
+
+        self.assertEqual(self.task.position, 3)
+        self.assertEqual(second_task.position, 1)
+        self.assertEqual(third_task.position, 2)
+
+    def test_move_preserves_assignees(self):
+        from apps.tasks.services import assign_task
+
+        assign_task(
+            task=self.task,
+            user=self.owner,
+            actor=self.member,
+        )
+
+        response = self.client.post(
+            self.url,
+            {
+                "target_board_list_id": str(self.target_list.pk),
+                "position": 1,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [item["id"] for item in response.data["assignees"]],
+            [str(self.owner.pk)],
+        )
+
+    def test_member_cannot_move_another_users_task(self):
+        other_task = create_task(
+            board_list=self.source_list,
+            title="Owner task",
+            created_by=self.owner,
+        )
+
+        response = self.client.post(
+            f"/api/tasks/{other_task.pk}/move/",
+            {
+                "target_board_list_id": str(self.target_list.pk),
+                "position": 1,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+        other_task.refresh_from_db()
+        self.assertEqual(other_task.board_list, self.source_list)
+
+    def test_move_rejects_target_list_from_another_board(self):
+        another_board = create_board(
+            workspace=self.workspace,
+            name="Another board",
+            created_by=self.owner,
+        )
+        another_list = another_board.lists.get(position=1)
+
+        response = self.client.post(
+            self.url,
+            {
+                "target_board_list_id": str(another_list.pk),
+                "position": 1,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.board_list, self.source_list)
+
+    def test_move_rejects_invalid_position(self):
+        response = self.client.post(
+            self.url,
+            {
+                "target_board_list_id": str(self.target_list.pk),
+                "position": 0,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_unauthenticated_user_cannot_move_task(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.client.post(
+            self.url,
+            {
+                "target_board_list_id": str(self.target_list.pk),
+                "position": 1,
+            },
+            format="json",
+        )
 
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
