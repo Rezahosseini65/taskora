@@ -117,23 +117,6 @@ def _get_task_membership(*, workspace, actor):
     return membership
 
 
-def _require_task_manager(*, workspace, actor):
-    membership = _get_task_membership(
-        workspace=workspace,
-        actor=actor,
-    )
-
-    if membership.role not in (
-        WorkspaceRole.OWNER,
-        WorkspaceRole.ADMIN,
-    ):
-        raise ValidationError(
-            "Only workspace owners and admins can manage all tasks."
-        )
-
-    return membership
-
-
 def _require_task_editor(*, workspace, task, actor):
     membership = _get_task_membership(
         workspace=workspace,
@@ -499,7 +482,6 @@ def move_task(
     )
 
     return task
-
 
 
 @transaction.atomic

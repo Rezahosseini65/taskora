@@ -151,6 +151,13 @@ class TaskDetailViewPerformanceTests(APITestCase):
     def test_retrieve_task_query_count_is_constant_with_multiple_assignees(self):
         query_counts = {}
 
+        # Warm up task hierarchy cache before measuring query counts.
+        warmup_response = self.client.get(self.url)
+        self.assertEqual(
+            warmup_response.status_code,
+            status.HTTP_200_OK,
+        )
+
         for assignee_count in (1, 5, 20):
             users = [
                 User.objects.create_user(

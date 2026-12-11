@@ -1,9 +1,11 @@
 from datetime import timedelta
+from unittest.mock import patch
 
 from django.core.exceptions import ValidationError
 from django.test import TestCase
 from django.utils import timezone
 
+from apps.boards.services import create_board
 from apps.organizations.models import (
     MembershipPolicy,
     MembershipStatus as OrganizationMembershipStatus,
@@ -13,15 +15,6 @@ from apps.organizations.services import (
     create_organization,
     join_organization,
 )
-from apps.workspaces.models import (
-    MembershipStatus,
-    WorkspaceMembership,
-)
-from apps.workspaces.services import (
-    create_workspace,
-    join_workspace,
-)
-from apps.boards.services import create_board
 from apps.tasks.models import Task, TaskAssignee
 from apps.tasks.services import (
     assign_task,
@@ -34,6 +27,14 @@ from apps.tasks.services import (
     update_task,
 )
 from apps.users.models import User
+from apps.workspaces.models import (
+    MembershipStatus,
+    WorkspaceMembership,
+)
+from apps.workspaces.services import (
+    create_workspace,
+    join_workspace,
+)
 from common.cache.services import build_versioned_cache_key
 
 
@@ -1213,6 +1214,21 @@ class UpdateTaskServiceTests(TestCase):
         self.assertNotEqual(old_task_key, new_task_key)
         self.assertNotEqual(old_list_key, new_list_key)
 
+    def test_empty_update_does_not_invalidate_task_or_list_cache(self):
+        task = self.create_test_task()
+
+        with (
+            patch("apps.tasks.services.invalidate_task_change") as invalidate_change,
+            patch("apps.tasks.services.invalidate_task_list") as invalidate_list,
+        ):
+            update_task(
+                task=task,
+                actor=self.owner,
+            )
+
+        invalidate_change.assert_not_called()
+        invalidate_list.assert_not_called()
+
     def test_delete_task_invalidates_task_and_list_cache(self):
         task = self.create_test_task()
 
@@ -1342,6 +1358,7 @@ class UpdateTaskServiceTests(TestCase):
 
         self.assertNotEqual(old_task_key, new_task_key)
         self.assertNotEqual(old_list_key, new_list_key)
+
 
 class GetBoardListForTaskReadTests(TestCase):
     @classmethod

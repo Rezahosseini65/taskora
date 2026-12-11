@@ -31,6 +31,12 @@ from apps.workspaces.models import (
     MembershipStatus as WorkspaceMembershipStatus,
     WorkspaceMembership,
 )
+from apps.tasks.cache import (
+    build_task_list_cache_key,
+    get_cached_task_list,
+    cache_task_list,
+    get_task_hierarchy,
+)
 from common.authentication.jwt import CookieJWTAuthentication
 
 
@@ -90,39 +96,71 @@ class TaskListCreateView(APIView):
         except DjangoValidationError as exc:
             raise ValidationError(exc.messages) from exc
 
-        tasks = list(
-            Task.objects
-            .filter(board_list=board_list)
-            .select_related(
-                "created_by",
-                "board_list__board__workspace__organization",
-            )
-            .prefetch_related(
-                Prefetch(
-                    "assignee_records",
-                    queryset=(
-                        TaskAssignee.objects
-                        .filter(unassigned_at__isnull=True)
-                        .select_related("user")
-                    ),
-                    to_attr="active_assignee_records",
-                )
-            )
-            .order_by("position")
+        workspace = board_list.board.workspace
+        organization = workspace.organization
+
+        cache_key = build_task_list_cache_key(
+            board_list_id=board_list.pk,
+            user_id=request.user.pk,
+            organization_id=organization.pk,
+            workspace_id=workspace.pk,
         )
 
+        cached_data = get_cached_task_list(key=cache_key)
+
+        if cached_data is None:
+            tasks = list(
+                Task.objects
+                .filter(board_list=board_list)
+                .select_related(
+                    "created_by",
+                    "board_list__board__workspace__organization",
+                )
+                .prefetch_related(
+                    Prefetch(
+                        "assignee_records",
+                        queryset=(
+                            TaskAssignee.objects
+                            .filter(unassigned_at__isnull=True)
+                            .select_related("user")
+                        ),
+                        to_attr="active_assignee_records",
+                    )
+                )
+                .order_by("position")
+            )
+
+            assigned_user_ids = {
+                assignment.user_id
+                for task in tasks
+                for assignment in task.active_assignee_records
+            }
+
+            serializer = TaskReadSerializer(
+                tasks,
+                many=True,
+                context={
+                    "request": request,
+                    "active_assignee_user_ids": assigned_user_ids,
+                },
+            )
+
+            cached_data = list(serializer.data)
+
+            cache_task_list(
+                key=cache_key,
+                data=cached_data,
+            )
+
         assigned_user_ids = {
-            assignment.user_id
-            for task in tasks
-            for assignment in task.active_assignee_records
+            assignee["id"]
+            for task_data in cached_data
+            for assignee in task_data["assignees"]
         }
 
         active_assignee_user_ids = set()
 
         if assigned_user_ids:
-            workspace = board_list.board.workspace
-            organization = workspace.organization
-
             active_org_user_ids = set(
                 OrganizationMembership.objects.filter(
                     organization=organization,
@@ -143,16 +181,24 @@ class TaskListCreateView(APIView):
                 active_org_user_ids & active_workspace_user_ids
             )
 
-        serializer = TaskReadSerializer(
-            tasks,
-            many=True,
-            context={
-                "request": request,
-                "active_assignee_user_ids": active_assignee_user_ids,
-            },
-        )
+        active_assignee_user_ids = {
+            str(user_id)
+            for user_id in active_assignee_user_ids
+        }
 
-        return Response(serializer.data)
+        response_data = [
+            {
+                **task_data,
+                "assignees": [
+                    assignee
+                    for assignee in task_data["assignees"]
+                    if assignee["id"] in active_assignee_user_ids
+                ],
+            }
+            for task_data in cached_data
+        ]
+
+        return Response(response_data)
 
     @extend_schema(
         operation_id="task_create",
@@ -281,6 +327,19 @@ class TaskDetailView(APIView):
         return task, active_assignee_user_ids
 
     def _get_task_for_read(self, task_id, actor):
+        hierarchy = get_task_hierarchy(task_id=task_id)
+
+        if hierarchy is None or hierarchy["task_deleted"]:
+            raise ValidationError("Task does not exist or is deleted.")
+
+        if (
+            hierarchy["board_list_deleted"]
+            or hierarchy["board_deleted"]
+            or hierarchy["workspace_deleted"]
+            or hierarchy["organization_deleted"]
+        ):
+            raise ValidationError("Task or its parent resource is unavailable.")
+
         task = (
             Task.objects
             .filter(pk=task_id)
@@ -307,14 +366,6 @@ class TaskDetailView(APIView):
 
         workspace = task.board_list.board.workspace
         organization = workspace.organization
-
-        if (
-            task.board_list.deleted_at is not None
-            or task.board_list.board.deleted_at is not None
-            or workspace.deleted_at is not None
-            or organization.deleted_at is not None
-        ):
-            raise ValidationError("Task or its parent resource is unavailable.")
 
         if not OrganizationMembership.objects.filter(
             organization=organization,

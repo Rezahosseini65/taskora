@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 from django.utils import timezone
 
 from rest_framework import status
@@ -229,6 +231,91 @@ class TaskListCreateViewTests(APITestCase):
         )
 
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_second_list_request_uses_cache(self):
+        create_task(
+            board_list=self.board_list,
+            title="Cached task",
+            created_by=self.owner,
+        )
+
+        task_filter = Task.objects.filter
+
+        with patch.object(
+            Task.objects,
+            "filter",
+            wraps=task_filter,
+        ) as mocked_filter:
+            first_response = self.client.get(self.url)
+            second_response = self.client.get(self.url)
+
+        self.assertEqual(first_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(second_response.status_code, status.HTTP_200_OK)
+
+        self.assertEqual(first_response.data, second_response.data)
+
+        # Task.objects.filter must only run on the cache miss.
+        self.assertEqual(mocked_filter.call_count, 1)
+
+    def test_cached_task_list_excludes_inactive_assignees(self):
+        create_task(
+            board_list=self.board_list,
+            title="Assigned task",
+            created_by=self.owner,
+            assignees=[self.owner],
+        )
+
+        first_response = self.client.get(self.url)
+
+        self.assertEqual(first_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(first_response.data), 1)
+        self.assertEqual(
+            first_response.data[0]["assignees"][0]["id"],
+            str(self.owner.pk),
+        )
+
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=self.owner,
+        ).update(status=WorkspaceMembershipStatus.SUSPENDED)
+
+        second_response = self.client.get(self.url)
+
+        self.assertEqual(second_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(second_response.data), 1)
+        self.assertEqual(
+            second_response.data[0]["assignees"],
+            [],
+        )
+
+    def test_cached_task_list_excludes_assignees_with_inactive_organization_membership(self):
+        create_task(
+            board_list=self.board_list,
+            title="Assigned task",
+            created_by=self.owner,
+            assignees=[self.owner],
+        )
+
+        first_response = self.client.get(self.url)
+
+        self.assertEqual(first_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            first_response.data[0]["assignees"][0]["id"],
+            str(self.owner.pk),
+        )
+
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.owner,
+        ).update(status=OrganizationMembershipStatus.SUSPENDED)
+
+        second_response = self.client.get(self.url)
+
+        self.assertEqual(second_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            second_response.data[0]["assignees"],
+            [],
+        )
 
 
 class TaskDetailViewTests(APITestCase):
