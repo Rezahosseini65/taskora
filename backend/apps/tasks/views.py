@@ -38,6 +38,9 @@ from apps.tasks.cache import (
     get_cached_task_list,
     cache_task_list,
     get_task_hierarchy,
+    build_task_detail_cache_key,
+    get_cached_task_detail,
+    cache_task_detail,
 )
 from common.authentication.jwt import CookieJWTAuthentication
 
@@ -432,20 +435,138 @@ class TaskDetailView(APIView):
         },
     )
     def get(self, request, task_id):
-        task, active_assignee_user_ids = self._get_task_for_read(
+        # 1. Validate task hierarchy using hierarchy cache.
+        hierarchy = get_task_hierarchy(task_id=task_id)
+
+        if hierarchy is None or hierarchy["task_deleted"]:
+            raise ValidationError("Task does not exist or is deleted.")
+
+        if (
+            hierarchy["board_list_deleted"]
+            or hierarchy["board_deleted"]
+            or hierarchy["workspace_deleted"]
+            or hierarchy["organization_deleted"]
+        ):
+            raise ValidationError("Task or its parent resource is unavailable.")
+
+        organization_id = hierarchy["organization_id"]
+        workspace_id = hierarchy["workspace_id"]
+
+        # 2. Check actor memberships before accessing response cache.
+        if not OrganizationMembership.objects.filter(
+            organization_id=organization_id,
+            user=request.user,
+            status=OrganizationMembershipStatus.ACTIVE,
+        ).exists():
+            raise ValidationError("Active organization membership is required.")
+
+        if not WorkspaceMembership.objects.filter(
+            workspace_id=workspace_id,
+            user=request.user,
+            status=WorkspaceMembershipStatus.ACTIVE,
+        ).exists():
+            raise ValidationError("Active workspace membership is required.")
+
+        # 3. Build user-specific detail cache key.
+        cache_key = build_task_detail_cache_key(
             task_id=task_id,
-            actor=request.user,
+            user_id=request.user.pk,
+            organization_id=organization_id,
+            workspace_id=workspace_id,
         )
 
-        serializer = TaskReadSerializer(
-            task,
-            context={
-                "request": request,
-                "active_assignee_user_ids": active_assignee_user_ids,
-            },
-        )
+        cached_data = get_cached_task_detail(key=cache_key)
 
-        return Response(serializer.data)
+        # 4. Load and cache serialized task only on cache miss.
+        if cached_data is None:
+            task = (
+                Task.objects
+                .filter(pk=task_id)
+                .select_related(
+                    "created_by",
+                    "board_list__board__workspace__organization",
+                )
+                .prefetch_related(
+                    Prefetch(
+                        "assignee_records",
+                        queryset=(
+                            TaskAssignee.objects
+                            .filter(unassigned_at__isnull=True)
+                            .select_related("user")
+                        ),
+                        to_attr="active_assignee_records",
+                    )
+                )
+                .first()
+            )
+
+            if task is None:
+                raise ValidationError("Task does not exist or is deleted.")
+
+            assigned_user_ids = {
+                assignment.user_id
+                for assignment in task.active_assignee_records
+            }
+
+            serializer = TaskReadSerializer(
+                task,
+                context={
+                    "request": request,
+                    "active_assignee_user_ids": assigned_user_ids,
+                },
+            )
+
+            cached_data = dict(serializer.data)
+
+            cache_task_detail(
+                key=cache_key,
+                data=cached_data,
+            )
+
+        # 5. Revalidate assignee memberships on every request.
+        assigned_user_ids = {
+            assignee["id"]
+            for assignee in cached_data["assignees"]
+        }
+
+        active_assignee_user_ids = set()
+
+        if assigned_user_ids:
+            active_org_user_ids = set(
+                OrganizationMembership.objects.filter(
+                    organization_id=organization_id,
+                    user_id__in=assigned_user_ids,
+                    status=OrganizationMembershipStatus.ACTIVE,
+                ).values_list("user_id", flat=True)
+            )
+
+            active_workspace_user_ids = set(
+                WorkspaceMembership.objects.filter(
+                    workspace_id=workspace_id,
+                    user_id__in=assigned_user_ids,
+                    status=WorkspaceMembershipStatus.ACTIVE,
+                ).values_list("user_id", flat=True)
+            )
+
+            active_assignee_user_ids = (
+                active_org_user_ids & active_workspace_user_ids
+            )
+
+        active_assignee_user_ids = {
+            str(user_id)
+            for user_id in active_assignee_user_ids
+        }
+
+        response_data = {
+            **cached_data,
+            "assignees": [
+                assignee
+                for assignee in cached_data["assignees"]
+                if assignee["id"] in active_assignee_user_ids
+            ],
+        }
+
+        return Response(response_data)
 
     @extend_schema(
         operation_id="task_update",
@@ -516,7 +637,6 @@ class TaskDetailView(APIView):
             raise ValidationError(exc.messages) from exc
 
         return Response(status=status.HTTP_204_NO_CONTENT)
-
 
 
 class TaskMoveView(APIView):

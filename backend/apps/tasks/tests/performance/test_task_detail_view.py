@@ -20,8 +20,12 @@ from apps.workspaces.models import (
     MembershipStatus as WorkspaceMembershipStatus,
     WorkspaceMembership,
 )
-from apps.workspaces.services import create_workspace, join_workspace
+from apps.workspaces.services import (
+    create_workspace,
+    join_workspace,
+)
 from apps.boards.services import create_board
+from apps.tasks.cache import invalidate_task_detail
 from apps.tasks.models import Task, TaskAssignee
 from apps.tasks.services import create_task
 from apps.users.models import User
@@ -205,6 +209,10 @@ class TaskDetailViewPerformanceTests(APITestCase):
                 ]
             )
 
+            # Direct database writes bypass service-level cache invalidation.
+            with self.captureOnCommitCallbacks(execute=True):
+                invalidate_task_detail(task_id=self.task.pk)
+
             with CaptureQueriesContext(connection) as queries:
                 response = self.client.get(self.url)
 
@@ -225,6 +233,10 @@ class TaskDetailViewPerformanceTests(APITestCase):
                 user__in=users,
                 unassigned_at__isnull=True,
             ).update(unassigned_at=timezone.now())
+
+            # Invalidate cached response after direct database update.
+            with self.captureOnCommitCallbacks(execute=True):
+                invalidate_task_detail(task_id=self.task.pk)
 
             # Membership history is preserved; these users are unique
             # to this iteration and need no cleanup.

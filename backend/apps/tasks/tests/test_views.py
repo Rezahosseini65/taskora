@@ -1,6 +1,8 @@
 from unittest.mock import patch
 
 from django.utils import timezone
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -11,12 +13,13 @@ from apps.organizations.models import (
     MembershipPolicy,
     MembershipStatus as OrganizationMembershipStatus,
     OrganizationMembership,
+    OrganizationRole
 )
 from apps.organizations.services import (
     create_organization,
     join_organization,
 )
-from apps.tasks.models import Task
+from apps.tasks.models import Task, TaskAssignee
 from apps.tasks.services import create_task
 from apps.users.models import User
 from apps.workspaces.models import (
@@ -580,6 +583,101 @@ class TaskDetailViewTests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
 
+    def test_retrieve_task_uses_cache_on_second_request(self):
+        # First request: Cache Miss
+        with CaptureQueriesContext(connection) as first_queries:
+            first_response = self.client.get(self.url)
+
+        self.assertEqual(
+            first_response.status_code,
+            status.HTTP_200_OK,
+        )
+
+        first_query_sql = [
+            query["sql"].lower()
+            for query in first_queries.captured_queries
+        ]
+
+        self.assertTrue(
+            any("from \"tasks_task\"" in sql for sql in first_query_sql),
+            "First request should query the Task table.",
+        )
+
+        # Second request: Cache Hit
+        with CaptureQueriesContext(connection) as second_queries:
+            second_response = self.client.get(self.url)
+
+        self.assertEqual(
+            second_response.status_code,
+            status.HTTP_200_OK,
+        )
+
+        second_query_sql = [
+            query["sql"].lower()
+            for query in second_queries.captured_queries
+        ]
+
+        self.assertFalse(
+            any("from \"tasks_task\"" in sql for sql in second_query_sql),
+            "Second request should not query the Task table.",
+        )
+
+        self.assertFalse(
+            any("from \"tasks_taskassignee\"" in sql for sql in second_query_sql),
+            "Second request should not query TaskAssignee table.",
+        )
+
+        self.assertEqual(
+            first_response.data,
+            second_response.data,
+        )
+
+    def test_cached_task_filters_assignee_with_current_membership(self):
+        assignee = User.objects.create_user(
+            email="assignee@example.com",
+            password="testpass123",
+        )
+
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=assignee,
+            role=OrganizationRole.MEMBER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        WorkspaceMembership.objects.create(
+            workspace=self.workspace,
+            user=assignee,
+            role=OrganizationRole.MEMBER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        TaskAssignee.objects.create(
+            task=self.task,
+            user=assignee,
+            assigned_by=self.member,
+        )
+
+        # First request: populate detail cache
+        first_response = self.client.get(self.url)
+
+        self.assertEqual(first_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            len(first_response.data["assignees"]),
+            1,
+        )
+
+        # Deactivate assignee's workspace membership
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=assignee,
+        ).update(status=WorkspaceMembershipStatus.SUSPENDED)
+
+        # Second request: should use cache but filter inactive assignee
+        second_response = self.client.get(self.url)
+
+        self.assertEqual(second_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(second_response.data["assignees"], [])
 
 class TaskMoveViewTests(APITestCase):
     @classmethod
