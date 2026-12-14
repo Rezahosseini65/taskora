@@ -83,6 +83,91 @@ def _get_active_board_list(board_list_id):
     return board_list, board, workspace
 
 
+def _get_active_board_lists_for_move(*, source_id, target_id):
+    """
+    Lock both board lists and their shared parent hierarchy
+    in a single database query.
+    """
+    board_lists = {
+        board_list.pk: board_list
+        for board_list in (
+            BoardList.objects
+            .select_related(
+                "board__workspace__organization"
+            )
+            .select_for_update(
+                of=(
+                    "self",
+                    "board",
+                    "board__workspace",
+                    "board__workspace__organization",
+                )
+            )
+            .filter(
+                pk__in={source_id, target_id}
+            )
+            .order_by("pk")
+        )
+    }
+
+    source_board_list = board_lists.get(source_id)
+    target_board_list = board_lists.get(target_id)
+
+    if source_board_list is None:
+        raise ValidationError(
+            "Source board list does not exist or is deleted."
+        )
+
+    if target_board_list is None:
+        raise ValidationError(
+            "Target board list does not exist or is deleted."
+        )
+
+    for board_list in (source_board_list, target_board_list):
+        if board_list.is_archived:
+            raise ValidationError(
+                "Archived board lists cannot be modified."
+            )
+
+    board = source_board_list.board
+
+    if board.deleted_at is not None:
+        raise ValidationError(
+            "Board does not exist or is deleted."
+        )
+
+    if board.is_archived:
+        raise ValidationError(
+            "Archived boards cannot be modified."
+        )
+
+    if target_board_list.board_id != board.pk:
+        raise ValidationError(
+            "A task can only be moved between lists of the same board."
+        )
+
+    workspace = board.workspace
+
+    if workspace.deleted_at is not None:
+        raise ValidationError(
+            "Workspace does not exist or is deleted."
+        )
+
+    organization = workspace.organization
+
+    if organization.deleted_at is not None:
+        raise ValidationError(
+            "Parent organization does not exist or is deleted."
+        )
+
+    return (
+        source_board_list,
+        target_board_list,
+        board,
+        workspace,
+    )
+
+
 def _get_task_membership(*, workspace, actor):
     organization_membership = (
         OrganizationMembership.objects.select_for_update()
@@ -181,42 +266,64 @@ def _get_active_workspace_member(*, workspace, user):
     return workspace_membership
 
 
-def _resequence_active_tasks(*, board_list, ordered_tasks):
+def _resequence_active_tasks(
+    *,
+    board_list,
+    ordered_tasks,
+    position_rows=None,
+):
     """
     Reassign positions to active tasks while preserving positions
     reserved by soft-deleted tasks.
     """
-    all_positions = set(
-        Task.all_objects.filter(
-            board_list=board_list,
-        ).values_list("position", flat=True)
-    )
+    if position_rows is None:
+        position_rows = list(
+            Task.all_objects.filter(
+                board_list=board_list,
+            ).values_list("position", "deleted_at")
+        )
+
+    all_positions = {
+        position
+        for position, _ in position_rows
+    }
+
+    reserved_positions = {
+        position
+        for position, deleted_at in position_rows
+        if deleted_at is not None
+    }
 
     max_position = max(all_positions, default=0)
 
-    # Move active tasks to temporary positions first.
+    now = timezone.now()
+
     for index, task in enumerate(ordered_tasks, start=1):
         task.position = max_position + index
-        task.save(update_fields=["position", "updated_at"])
+        task.updated_at = now
 
-    # Assign final positions, skipping positions reserved by deleted tasks.
-    reserved_positions = set(
-        Task.all_objects.filter(
-            board_list=board_list,
-            deleted_at__isnull=False,
-        ).values_list("position", flat=True)
-    )
+    if ordered_tasks:
+        Task.objects.bulk_update(
+            ordered_tasks,
+            ["position", "updated_at"],
+        )
 
     next_position = 1
+    now = timezone.now()
 
     for task in ordered_tasks:
         while next_position in reserved_positions:
             next_position += 1
 
         task.position = next_position
-        task.save(update_fields=["position", "updated_at"])
-
+        task.updated_at = now
         next_position += 1
+
+    if ordered_tasks:
+        Task.objects.bulk_update(
+            ordered_tasks,
+            ["position", "updated_at"],
+        )
 
 
 @transaction.atomic
@@ -373,18 +480,15 @@ def move_task(
 
     source_board_list_id = task.board_list_id
 
-    source_board_list, source_board, workspace = (
-        _get_active_board_list(source_board_list_id)
+    (
+        source_board_list,
+        target_board_list,
+        source_board,
+        workspace,
+    ) = _get_active_board_lists_for_move(
+        source_id=source_board_list_id,
+        target_id=target_board_list.pk,
     )
-
-    target_board_list, target_board, target_workspace = (
-        _get_active_board_list(target_board_list.pk)
-    )
-
-    if source_board.pk != target_board.pk:
-        raise ValidationError(
-            "A task can only be moved between lists of the same board."
-        )
 
     _require_task_editor(
         workspace=workspace,
@@ -392,14 +496,46 @@ def move_task(
         actor=actor,
     )
 
-    if workspace.pk != target_workspace.pk:
-        raise ValidationError("Invalid target workspace.")
-
-    source_tasks = list(
-        Task.objects.filter(
-            board_list=source_board_list,
-        ).order_by("position", "pk")
+    # Read all tasks and position metadata for both lists in one query.
+    list_rows = list(
+        Task.all_objects.filter(
+            board_list_id__in=[
+                source_board_list.pk,
+                target_board_list.pk,
+            ]
+        )
+        .only(
+            "id",
+            "board_list",
+            "position",
+            "deleted_at",
+        )
+        .order_by("board_list_id", "position", "pk")
     )
+
+    source_rows = [
+        row
+        for row in list_rows
+        if row.board_list_id == source_board_list.pk
+    ]
+
+    target_rows = [
+        row
+        for row in list_rows
+        if row.board_list_id == target_board_list.pk
+    ]
+
+    # Active tasks used for ordering.
+    source_tasks = [
+        row for row in source_rows
+        if row.deleted_at is None
+    ]
+
+    # Position metadata includes soft-deleted tasks.
+    source_position_rows = [
+        (row.position, row.deleted_at)
+        for row in source_rows
+    ]
 
     # Move within the same BoardList.
     if source_board_list.pk == target_board_list.pk:
@@ -414,9 +550,8 @@ def move_task(
         _resequence_active_tasks(
             board_list=source_board_list,
             ordered_tasks=source_tasks,
+            position_rows=source_position_rows,
         )
-
-        task.refresh_from_db()
 
         invalidate_task_change(
             task_id=task.pk,
@@ -426,25 +561,30 @@ def move_task(
         return task
 
     # Move between two BoardLists.
-    target_tasks = list(
-        Task.objects.filter(
-            board_list=target_board_list,
-        ).order_by("position", "pk")
-    )
+    target_tasks = [
+        row for row in target_rows
+        if row.deleted_at is None
+    ]
+
+    target_position_rows = [
+        (row.position, row.deleted_at)
+        for row in target_rows
+    ]
 
     if position > len(target_tasks) + 1:
         raise ValidationError(
             "Position exceeds the available positions in the target list."
         )
 
-    # Temporarily move the task to a free position in the target list.
-    max_target_position = (
-        Task.all_objects.filter(
-            board_list=target_board_list,
-        ).aggregate(max_position=Max("position"))["max_position"]
-        or 0
+    max_target_position = max(
+        (
+            task_position
+            for task_position, _ in target_position_rows
+        ),
+        default=0,
     )
 
+    # Temporarily move the task to a free position in the target list.
     task.board_list = target_board_list
     task.position = max_target_position + 1
     task.save(
@@ -455,23 +595,32 @@ def move_task(
         ]
     )
 
-    # Reorder the source BoardList.
+    # Include the moved task's temporary position in target metadata.
+    target_position_rows.append((task.position, None))
+
+    # The moved task no longer belongs to the source list.
     source_tasks.remove(task)
+
+    source_position_rows = [
+        (row.position, row.deleted_at)
+        for row in source_rows
+        if row.pk != task.pk
+    ]
 
     _resequence_active_tasks(
         board_list=source_board_list,
         ordered_tasks=source_tasks,
+        position_rows=source_position_rows,
     )
 
-    # Insert the task at the requested target position.
+    # Insert the moved task at the requested target position.
     target_tasks.insert(position - 1, task)
 
     _resequence_active_tasks(
         board_list=target_board_list,
         ordered_tasks=target_tasks,
+        position_rows=target_position_rows,
     )
-
-    task.refresh_from_db()
 
     invalidate_task_change(
         task_id=task.pk,
