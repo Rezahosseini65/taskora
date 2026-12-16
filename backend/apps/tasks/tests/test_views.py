@@ -3,6 +3,7 @@ from unittest.mock import patch
 from django.utils import timezone
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
+from django.urls import reverse
 
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -1010,3 +1011,318 @@ class TaskMoveViewTests(APITestCase):
         )
 
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+
+class TaskAssignmentViewTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = User.objects.create_user(
+            email="task-assignment-owner@example.com",
+            password="TestPassword123!",
+        )
+        cls.member = User.objects.create_user(
+            email="task-assignment-member@example.com",
+            password="TestPassword123!",
+        )
+        cls.assignee = User.objects.create_user(
+            email="task-assignment-assignee@example.com",
+            password="TestPassword123!",
+        )
+
+        cls.organization = create_organization(
+            name="Task Assignment Organization",
+            created_by=cls.owner,
+            membership_policy=MembershipPolicy.PUBLIC,
+        )
+
+        cls.workspace = create_workspace(
+            organization=cls.organization,
+            name="Task Assignment Workspace",
+            created_by=cls.owner,
+            membership_policy=MembershipPolicy.PUBLIC,
+        )
+
+        for user in (cls.member, cls.assignee):
+            join_organization(
+                organization=cls.organization,
+                user=user,
+            )
+            join_workspace(
+                workspace=cls.workspace,
+                user=user,
+            )
+
+    def setUp(self):
+        self.board = create_board(
+            workspace=self.workspace,
+            name=f"Board {self._testMethodName}",
+            created_by=self.owner,
+        )
+        self.board_list = self.board.lists.get(position=1)
+
+        self.task = create_task(
+            board_list=self.board_list,
+            title="Assignment test task",
+            created_by=self.member,
+        )
+
+        self.assign_url = f"/api/tasks/{self.task.pk}/assign/"
+        self.unassign_url = f"/api/tasks/{self.task.pk}/unassign/"
+
+        self.client.force_authenticate(user=self.member)
+
+    def test_member_can_assign_active_workspace_member(self):
+        response = self.client.post(
+            self.assign_url,
+            {"user_id": str(self.assignee.pk)},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [item["id"] for item in response.data["assignees"]],
+            [str(self.assignee.pk)],
+        )
+
+        self.assertTrue(
+            TaskAssignee.objects.filter(
+                task=self.task,
+                user=self.assignee,
+                unassigned_at__isnull=True,
+            ).exists()
+        )
+
+    def test_assign_rejects_duplicate_assignment(self):
+        self.client.post(
+            self.assign_url,
+            {"user_id": str(self.assignee.pk)},
+            format="json",
+        )
+
+        response = self.client.post(
+            self.assign_url,
+            {"user_id": str(self.assignee.pk)},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_assign_rejects_inactive_organization_member(self):
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.assignee,
+        ).update(status=OrganizationMembershipStatus.SUSPENDED)
+
+        response = self.client.post(
+            self.assign_url,
+            {"user_id": str(self.assignee.pk)},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_assign_rejects_inactive_workspace_member(self):
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=self.assignee,
+        ).update(status=WorkspaceMembershipStatus.SUSPENDED)
+
+        response = self.client.post(
+            self.assign_url,
+            {"user_id": str(self.assignee.pk)},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_assign_rejects_nonexistent_user(self):
+        response = self.client.post(
+            self.assign_url,
+            {"user_id": "00000000-0000-0000-0000-000000000000"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_member_can_unassign_user_and_preserve_history(self):
+        assignment = TaskAssignee.objects.create(
+            task=self.task,
+            user=self.assignee,
+            assigned_by=self.member,
+        )
+
+        response = self.client.post(
+            self.unassign_url,
+            {"user_id": str(self.assignee.pk)},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["assignees"], [])
+
+        assignment.refresh_from_db()
+
+        self.assertIsNotNone(assignment.unassigned_at)
+        self.assertTrue(
+            TaskAssignee.objects.filter(pk=assignment.pk).exists()
+        )
+
+    def test_unassign_rejects_inactive_assignment(self):
+        response = self.client.post(
+            self.unassign_url,
+            {"user_id": str(self.assignee.pk)},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_member_cannot_assign_task_created_by_another_member(self):
+        other_task = create_task(
+            board_list=self.board_list,
+            title="Another member task",
+            created_by=self.owner,
+        )
+
+        response = self.client.post(
+            f"/api/tasks/{other_task.pk}/assign/",
+            {"user_id": str(self.assignee.pk)},
+            format="json",
+        )
+        
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_owner_can_assign_task_created_by_another_member(self):
+        other_task = create_task(
+            board_list=self.board_list,
+            title="Another member task",
+            created_by=self.member,
+        )
+
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.post(
+            f"/api/tasks/{other_task.pk}/assign/",
+            {"user_id": str(self.assignee.pk)},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_member_cannot_unassign_task_created_by_another_member(self):
+        task = Task.objects.create(
+            board_list=self.board_list,
+            title="Another member's task",
+            created_by=self.owner,
+            position=2,
+        )
+
+        TaskAssignee.objects.create(
+            task=task,
+            user=self.assignee,
+            assigned_by=self.owner,
+        )
+
+        response = self.client.post(
+            self.unassign_url,
+            {"user_id": str(self.assignee.pk)},
+            format="json",
+        )
+        
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+        assignment = TaskAssignee.objects.get(
+            task=task,
+            user=self.assignee,
+            unassigned_at__isnull=True,
+        )
+        self.assertIsNone(assignment.unassigned_at)
+
+    def test_user_can_be_assigned_again_after_unassignment(self):
+        first_response = self.client.post(
+            self.assign_url,
+            {"user_id": str(self.assignee.pk)},
+            format="json",
+        )
+
+        self.assertEqual(first_response.status_code, status.HTTP_200_OK)
+
+        first_assignment = TaskAssignee.objects.get(
+            task=self.task,
+            user=self.assignee,
+            unassigned_at__isnull=True,
+        )
+
+        unassign_response = self.client.post(
+            self.unassign_url,
+            {"user_id": str(self.assignee.pk)},
+            format="json",
+        )
+
+        self.assertEqual(unassign_response.status_code, status.HTTP_200_OK)
+
+        first_assignment.refresh_from_db()
+        self.assertIsNotNone(first_assignment.unassigned_at)
+
+        second_response = self.client.post(
+            self.assign_url,
+            {"user_id": str(self.assignee.pk)},
+            format="json",
+        )
+
+        self.assertEqual(second_response.status_code, status.HTTP_200_OK)
+
+        assignments = TaskAssignee.objects.filter(
+            task=self.task,
+            user=self.assignee,
+        ).order_by("assigned_at")
+
+        self.assertEqual(assignments.count(), 2)
+        self.assertIsNotNone(assignments[0].unassigned_at)
+        self.assertIsNone(assignments[1].unassigned_at)
+
+    def test_assign_and_unassign_invalidate_task_detail_cache(self):
+        detail_url = reverse(
+            "tasks:task-detail",
+            kwargs={"task_id": self.task.pk},
+        )
+
+        # Prime detail cache.
+        initial_response = self.client.get(detail_url)
+
+        self.assertEqual(initial_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(initial_response.data["assignees"], [])
+
+        # Assign user and execute on_commit callbacks.
+        with self.captureOnCommitCallbacks(execute=True):
+            assign_response = self.client.post(
+                self.assign_url,
+                {"user_id": str(self.assignee.pk)},
+                format="json",
+            )
+
+        self.assertEqual(assign_response.status_code, status.HTTP_200_OK)
+
+        # Read from detail endpoint after cache invalidation.
+        assigned_response = self.client.get(detail_url)
+
+        self.assertEqual(assigned_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [item["id"] for item in assigned_response.data["assignees"]],
+            [str(self.assignee.pk)],
+        )
+
+        # Unassign user and execute on_commit callbacks.
+        with self.captureOnCommitCallbacks(execute=True):
+            unassign_response = self.client.post(
+                self.unassign_url,
+                {"user_id": str(self.assignee.pk)},
+                format="json",
+            )
+
+        self.assertEqual(unassign_response.status_code, status.HTTP_200_OK)
+
+        # Read again after cache invalidation.
+        unassigned_response = self.client.get(detail_url)
+
+        self.assertEqual(unassigned_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(unassigned_response.data["assignees"], [])

@@ -20,6 +20,7 @@ from apps.tasks.serializers import (
     TaskReadSerializer,
     TaskUpdateSerializer,
     TaskMoveSerializer,
+    TaskAssigneeCreateSerializer,
 )
 from apps.tasks.services import (
     create_task,
@@ -28,6 +29,8 @@ from apps.tasks.services import (
     delete_task,
     restore_task,
     move_task,
+    assign_task,
+    unassign_task,
 )
 from apps.users.models import User
 from apps.workspaces.models import (
@@ -728,6 +731,129 @@ class TaskRestoreView(APIView):
 
         task, active_assignee_user_ids = TaskDetailView()._load_task_for_response(
             task_id=task.pk,
+        )
+
+        response_serializer = TaskReadSerializer(
+            task,
+            context={
+                "request": request,
+                "active_assignee_user_ids": active_assignee_user_ids,
+            },
+        )
+
+        return Response(response_serializer.data)
+
+
+
+class TaskAssignView(APIView):
+    permission_classes = [IsAuthenticated]
+    authentication_classes = [CookieJWTAuthentication]
+
+    @extend_schema(
+        operation_id="task_assign",
+        summary="Assign a user to a task",
+        description=(
+            "Assign an active workspace member to a task. "
+            "The actor must have permission to edit the task."
+        ),
+        request=TaskAssigneeCreateSerializer,
+        responses={
+            200: TaskReadSerializer,
+            400: OpenApiResponse(
+                description="Invalid user, existing assignment, or insufficient permissions."
+            ),
+            401: OpenApiResponse(
+                description="Authentication credentials were not provided or are invalid."
+            ),
+        },
+    )
+    def post(self, request, task_id):
+        serializer = TaskAssigneeCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        user = User.objects.filter(
+            pk=serializer.validated_data["user_id"]
+        ).first()
+
+        if user is None:
+            raise ValidationError({
+                "user_id": "User does not exist."
+            })
+
+        try:
+            assign_task(
+                task=Task(pk=task_id),
+                user=user,
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        task, active_assignee_user_ids = (
+            TaskDetailView()._load_task_for_response(
+                task_id=task_id,
+            )
+        )
+
+        response_serializer = TaskReadSerializer(
+            task,
+            context={
+                "request": request,
+                "active_assignee_user_ids": active_assignee_user_ids,
+            },
+        )
+
+        return Response(response_serializer.data)
+
+
+class TaskUnassignView(APIView):
+    permission_classes = [IsAuthenticated]
+    authentication_classes = [CookieJWTAuthentication]
+
+    @extend_schema(
+        operation_id="task_unassign",
+        summary="Unassign a user from a task",
+        description=(
+            "Remove an active assignment while preserving assignment history. "
+            "The actor must have permission to edit the task."
+        ),
+        request=TaskAssigneeCreateSerializer,
+        responses={
+            200: TaskReadSerializer,
+            400: OpenApiResponse(
+                description="Invalid user, inactive assignment, or insufficient permissions."
+            ),
+            401: OpenApiResponse(
+                description="Authentication credentials were not provided or are invalid."
+            ),
+        },
+    )
+    def post(self, request, task_id):
+        serializer = TaskAssigneeCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        user = User.objects.filter(
+            pk=serializer.validated_data["user_id"]
+        ).first()
+
+        if user is None:
+            raise ValidationError({
+                "user_id": "User does not exist."
+            })
+
+        try:
+            unassign_task(
+                task=Task(pk=task_id),
+                user=user,
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        task, active_assignee_user_ids = (
+            TaskDetailView()._load_task_for_response(
+                task_id=task_id,
+            )
         )
 
         response_serializer = TaskReadSerializer(
