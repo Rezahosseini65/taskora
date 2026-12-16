@@ -22,12 +22,24 @@ from apps.tasks.cache import (
 )
 from .models import Task, TaskAssignee
 
+
 _UNSET = object()
 
 
 def _get_active_board_list(board_list_id):
     board_list = (
-        BoardList.objects.select_for_update()
+        BoardList.objects
+        .select_related(
+            "board__workspace__organization"
+        )
+        .select_for_update(
+            of=(
+                "self",
+                "board",
+                "board__workspace",
+                "board__workspace__organization",
+            )
+        )
         .filter(pk=board_list_id)
         .first()
     )
@@ -42,13 +54,9 @@ def _get_active_board_list(board_list_id):
             "Archived board lists cannot be modified."
         )
 
-    board = (
-        Board.objects.select_for_update()
-        .filter(pk=board_list.board_id)
-        .first()
-    )
+    board = board_list.board
 
-    if board is None:
+    if board.deleted_at is not None:
         raise ValidationError(
             "Board does not exist or is deleted."
         )
@@ -58,24 +66,16 @@ def _get_active_board_list(board_list_id):
             "Archived boards cannot be modified."
         )
 
-    workspace = (
-        Workspace.objects.select_for_update()
-        .filter(pk=board.workspace_id)
-        .first()
-    )
+    workspace = board.workspace
 
-    if workspace is None:
+    if workspace.deleted_at is not None:
         raise ValidationError(
             "Workspace does not exist or is deleted."
         )
 
-    organization = (
-        Organization.objects.select_for_update()
-        .filter(pk=workspace.organization_id)
-        .first()
-    )
+    organization = workspace.organization
 
-    if organization is None:
+    if organization.deleted_at is not None:
         raise ValidationError(
             "Parent organization does not exist or is deleted."
         )
@@ -689,7 +689,6 @@ def restore_task(*, task, actor):
     )
 
     task.deleted_at = None
-    task.full_clean()
     task.save(update_fields=["deleted_at", "updated_at"])
 
     invalidate_task_change(
