@@ -26,6 +26,7 @@ from apps.tasks.services import (
     get_board_list_for_task_read,
     update_task,
     delete_task,
+    restore_task,
     move_task,
 )
 from apps.users.models import User
@@ -674,6 +675,53 @@ class TaskMoveView(APIView):
                     pk=serializer.validated_data["target_board_list_id"]
                 ),
                 position=serializer.validated_data["position"],
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        task, active_assignee_user_ids = TaskDetailView()._load_task_for_response(
+            task_id=task.pk,
+        )
+
+        response_serializer = TaskReadSerializer(
+            task,
+            context={
+                "request": request,
+                "active_assignee_user_ids": active_assignee_user_ids,
+            },
+        )
+
+        return Response(response_serializer.data)
+
+
+class TaskRestoreView(APIView):
+    permission_classes = [IsAuthenticated]
+    authentication_classes = [CookieJWTAuthentication]
+
+    @extend_schema(
+        operation_id="task_restore",
+        summary="Restore a task",
+        description=(
+            "Restore a soft-deleted task. "
+            "The parent resources must be active, and the actor "
+            "must have permission to edit the task."
+        ),
+        request=None,
+        responses={
+            200: TaskReadSerializer,
+            400: OpenApiResponse(
+                description="Task cannot be restored or the actor lacks permission."
+            ),
+            401: OpenApiResponse(
+                description="Authentication credentials were not provided or are invalid."
+            ),
+        },
+    )
+    def post(self, request, task_id):
+        try:
+            task = restore_task(
+                task=Task(pk=task_id),
+                actor=request.user,
             )
         except DjangoValidationError as exc:
             raise ValidationError(exc.messages) from exc

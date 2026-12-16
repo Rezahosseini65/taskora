@@ -20,7 +20,7 @@ from apps.organizations.services import (
     join_organization,
 )
 from apps.tasks.models import Task, TaskAssignee
-from apps.tasks.services import create_task
+from apps.tasks.services import create_task, delete_task
 from apps.users.models import User
 from apps.workspaces.models import (
     MembershipStatus as WorkspaceMembershipStatus,
@@ -328,6 +328,61 @@ class TaskListCreateViewTests(APITestCase):
         )
 
 
+    def test_restore_invalidates_task_list_and_detail_caches(self):
+        task = create_task(
+            board_list=self.board_list,
+            title="Task to restore",
+            created_by=self.member,
+        )
+        detail_url = f"/api/tasks/{task.pk}/"
+
+        # Prime both caches.
+        list_response = self.client.get(self.url)
+        detail_response = self.client.get(detail_url)
+
+        self.assertEqual(list_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(detail_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(list_response.data), 1)
+
+        # Delete through the service so cache invalidation runs.
+        with self.captureOnCommitCallbacks(execute=True):
+            delete_task(
+                task=task,
+                actor=self.member,
+            )
+
+        deleted_list_response = self.client.get(self.url)
+        deleted_detail_response = self.client.get(detail_url)
+
+        self.assertEqual(deleted_list_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(deleted_list_response.data), 0)
+        self.assertEqual(
+            deleted_detail_response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Restore through the API.
+        with self.captureOnCommitCallbacks(execute=True):
+            restore_response = self.client.post(f"{detail_url}restore/")
+
+        self.assertEqual(restore_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(restore_response.data["id"], str(task.pk))
+
+        # Both endpoints must return the restored task.
+        restored_list_response = self.client.get(self.url)
+        restored_detail_response = self.client.get(detail_url)
+
+        self.assertEqual(restored_list_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(restored_list_response.data), 1)
+        self.assertEqual(
+            restored_list_response.data[0]["id"],
+            str(task.pk),
+        )
+
+        self.assertEqual(restored_detail_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(restored_detail_response.data["id"], str(task.pk))
+
+
 class TaskDetailViewTests(APITestCase):
     @classmethod
     def setUpTestData(cls):
@@ -583,6 +638,78 @@ class TaskDetailViewTests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
 
+    # --------------------------------------------------
+    # RESTORE
+    # --------------------------------------------------
+
+    def test_member_can_restore_own_deleted_task(self):
+        self.task.deleted_at = timezone.now()
+        self.task.save(update_fields=["deleted_at"])
+
+        response = self.client.post(
+            f"{self.url}restore/"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["id"], str(self.task.pk))
+
+        self.task.refresh_from_db()
+        self.assertIsNone(self.task.deleted_at)
+
+    def test_owner_can_restore_task_created_by_member(self):
+        self.task.deleted_at = timezone.now()
+        self.task.save(update_fields=["deleted_at"])
+
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.post(
+            f"{self.url}restore/"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.task.refresh_from_db()
+        self.assertIsNone(self.task.deleted_at)
+
+    def test_member_cannot_restore_another_users_task(self):
+        self.task.created_by = self.owner
+        self.task.save(update_fields=["created_by", "updated_at"])
+
+        self.task.deleted_at = timezone.now()
+        self.task.save(update_fields=["deleted_at"])
+
+        response = self.client.post(
+            f"{self.url}restore/"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.task.refresh_from_db()
+        self.assertIsNotNone(self.task.deleted_at)
+
+    def test_active_task_cannot_be_restored(self):
+        response = self.client.post(
+            f"{self.url}restore/"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_unauthenticated_user_cannot_restore_task(self):
+        self.task.deleted_at = timezone.now()
+        self.task.save(update_fields=["deleted_at"])
+
+        self.client.force_authenticate(user=None)
+
+        response = self.client.post(
+            f"{self.url}restore/"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    # --------------------------------------------------
+    # CACHE
+    # --------------------------------------------------
+
     def test_retrieve_task_uses_cache_on_second_request(self):
         # First request: Cache Miss
         with CaptureQueriesContext(connection) as first_queries:
@@ -678,6 +805,7 @@ class TaskDetailViewTests(APITestCase):
 
         self.assertEqual(second_response.status_code, status.HTTP_200_OK)
         self.assertEqual(second_response.data["assignees"], [])
+
 
 class TaskMoveViewTests(APITestCase):
     @classmethod

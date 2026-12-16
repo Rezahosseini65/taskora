@@ -4,6 +4,7 @@ from .views import (
     TaskListCreateView,
     TaskDetailView,
     TaskMoveView,
+    TaskRestoreView,
 )
 
 
@@ -24,5 +25,10 @@ urlpatterns = [
         "<uuid:task_id>/move/",
         TaskMoveView.as_view(),
         name="task-move",
+    ),
+    path(
+        "<uuid:task_id>/restore/",
+        TaskRestoreView.as_view(),
+        name="task-restore",
     ),
 ]
