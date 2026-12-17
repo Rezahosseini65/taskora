@@ -14,7 +14,7 @@ from apps.workspaces.models import (
     WorkspaceMembership,
     WorkspaceRole,
 )
-
+from .cache import invalidate_board_list_collection
 from .models import BoardList
 
 
@@ -152,6 +152,66 @@ def _require_minimum_active_lists(*, board):
         )
 
 
+def get_board_for_board_list_read(*, board_id, actor):
+    board = (
+        Board.objects
+        .select_related("workspace__organization")
+        .filter(pk=board_id)
+        .first()
+    )
+
+    if board is None:
+        raise ValidationError(
+            "Board does not exist or is deleted."
+        )
+
+    workspace = board.workspace
+    organization = workspace.organization
+
+    if board.is_archived:
+        raise ValidationError(
+            "Archived boards are unavailable."
+        )
+
+    if workspace.deleted_at is not None:
+        raise ValidationError(
+            "Workspace does not exist or is deleted."
+        )
+
+    if organization.deleted_at is not None:
+        raise ValidationError(
+            "Parent organization does not exist or is deleted."
+        )
+
+    has_active_organization_membership = (
+        OrganizationMembership.objects.filter(
+            organization=organization,
+            user=actor,
+            status=OrganizationMembershipStatus.ACTIVE,
+        ).exists()
+    )
+
+    if not has_active_organization_membership:
+        raise ValidationError(
+            "You must be an active member of the parent organization."
+        )
+
+    has_active_workspace_membership = (
+        WorkspaceMembership.objects.filter(
+            workspace=workspace,
+            user=actor,
+            status=MembershipStatus.ACTIVE,
+        ).exists()
+    )
+
+    if not has_active_workspace_membership:
+        raise ValidationError(
+            "You must be an active member of this workspace."
+        )
+
+    return board
+
+
 @transaction.atomic
 def create_board_list(
     *,
@@ -193,6 +253,8 @@ def create_board_list(
     board_list.full_clean()
     board_list.save()
 
+    invalidate_board_list_collection(board_id=board.pk)
+
     return board_list
 
 
@@ -230,6 +292,8 @@ def update_board_list(
 
     board_list.full_clean()
     board_list.save()
+
+    invalidate_board_list_collection(board_id=board.pk)
 
     return board_list
 
@@ -297,6 +361,8 @@ def reorder_board_lists(*, board, actor, ordered_list_ids):
 
     BoardList.objects.bulk_update(reordered_lists, ["position"])
 
+    invalidate_board_list_collection(board_id=board.pk)
+
     return reordered_lists
 
 
@@ -323,6 +389,8 @@ def archive_board_list(*, board_list, actor):
         update_fields=["is_archived", "updated_at"]
     )
 
+    invalidate_board_list_collection(board_id=board.pk)
+
     return board_list
 
 
@@ -341,6 +409,8 @@ def unarchive_board_list(*, board_list, actor):
     board_list.is_archived = False
     board_list.save(update_fields=["is_archived", "updated_at"])
 
+    invalidate_board_list_collection(board_id=board.pk)
+
     return board_list
 
 
@@ -356,6 +426,8 @@ def delete_board_list(*, board_list, actor):
     _require_minimum_active_lists(board=board)
 
     board_list.soft_delete()
+
+    invalidate_board_list_collection(board_id=board.pk)
 
     return board_list
 
@@ -386,5 +458,7 @@ def restore_board_list(*, board_list, actor):
     board_list.save(
         update_fields=["deleted_at", "updated_at"]
     )
+
+    invalidate_board_list_collection(board_id=board.pk)
 
     return board_list

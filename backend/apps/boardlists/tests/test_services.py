@@ -1,6 +1,12 @@
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.test import TestCase
 
+from apps.boardlists.cache import (
+    build_board_list_cache_key,
+    cache_board_lists,
+    get_cached_board_lists,
+)
 from apps.boardlists.models import BoardList
 from apps.boardlists.services import (
     create_board_list,
@@ -10,6 +16,7 @@ from apps.boardlists.services import (
     unarchive_board_list,
     delete_board_list,
     restore_board_list,
+    get_board_for_board_list_read,
 )
 from apps.boards.services import create_board
 from apps.organizations.models import OrganizationMembership, OrganizationRole
@@ -79,6 +86,77 @@ class BoardListServiceTestCase(TestCase):
             name="Development",
             created_by=cls.owner,
         )
+
+
+class BoardListReadServiceTests(BoardListServiceTestCase):
+
+    def test_owner_can_read_board(self):
+        board = get_board_for_board_list_read(
+            board_id=self.board.pk,
+            actor=self.owner,
+        )
+
+        self.assertEqual(board, self.board)
+
+    def test_admin_can_read_board(self):
+        board = get_board_for_board_list_read(
+            board_id=self.board.pk,
+            actor=self.admin,
+        )
+
+        self.assertEqual(board, self.board)
+
+    def test_member_can_read_board(self):
+        board = get_board_for_board_list_read(
+            board_id=self.board.pk,
+            actor=self.member,
+        )
+
+        self.assertEqual(board, self.board)
+
+    def test_non_member_cannot_read_board(self):
+        with self.assertRaises(ValidationError):
+            get_board_for_board_list_read(
+                board_id=self.board.pk,
+                actor=self.non_member,
+            )
+
+    def test_archived_board_cannot_be_read(self):
+        self.board.is_archived = True
+        self.board.save(update_fields=["is_archived", "updated_at"])
+
+        with self.assertRaises(ValidationError):
+            get_board_for_board_list_read(
+                board_id=self.board.pk,
+                actor=self.owner,
+            )
+
+    def test_deleted_board_cannot_be_read(self):
+        self.board.soft_delete()
+
+        with self.assertRaises(ValidationError):
+            get_board_for_board_list_read(
+                board_id=self.board.pk,
+                actor=self.owner,
+            )
+
+    def test_deleted_workspace_cannot_be_read(self):
+        self.workspace.soft_delete()
+
+        with self.assertRaises(ValidationError):
+            get_board_for_board_list_read(
+                board_id=self.board.pk,
+                actor=self.owner,
+            )
+
+    def test_deleted_organization_cannot_be_read(self):
+        self.organization.soft_delete()
+
+        with self.assertRaises(ValidationError):
+            get_board_for_board_list_read(
+                board_id=self.board.pk,
+                actor=self.owner,
+            )
 
 
 class CreateBoardListTests(BoardListServiceTestCase):
@@ -965,3 +1043,175 @@ class RestoreBoardListTests(BoardListServiceTestCase):
             restored.settings,
             {"color": "blue"},
         )
+
+
+class BoardListCacheInvalidationTests(BoardListServiceTestCase):
+
+    def setUp(self):
+        cache.clear()
+
+        self.board_list = BoardList.objects.get(
+            board=self.board,
+            position=1,
+        )
+
+        self.cache_key = build_board_list_cache_key(
+            board_id=self.board.pk,
+            user_id=self.owner.pk,
+            organization_id=self.organization.pk,
+            workspace_id=self.workspace.pk,
+        )
+
+        self.another_board = create_board(
+            workspace=self.workspace,
+            name="Another Board",
+            created_by=self.owner,
+        )
+
+        self.another_cache_key = build_board_list_cache_key(
+            board_id=self.another_board.pk,
+            user_id=self.owner.pk,
+            organization_id=self.organization.pk,
+            workspace_id=self.workspace.pk,
+        )
+
+    def _prime_caches(self):
+        cache_board_lists(key=self.cache_key, data=["board-list-cache"])
+        cache_board_lists(
+            key=self.another_cache_key,
+            data=["another-board-cache"],
+        )
+
+    
+    def _assert_board_cache_invalidated(self):
+        new_cache_key = build_board_list_cache_key(
+            board_id=self.board.pk,
+            user_id=self.owner.pk,
+            organization_id=self.organization.pk,
+            workspace_id=self.workspace.pk,
+        )
+
+        self.assertNotEqual(new_cache_key, self.cache_key)
+        self.assertIsNone(
+            get_cached_board_lists(key=new_cache_key)
+        )
+
+        another_board_cache_key = build_board_list_cache_key(
+            board_id=self.another_board.pk,
+            user_id=self.owner.pk,
+            organization_id=self.organization.pk,
+            workspace_id=self.workspace.pk,
+        )
+
+        self.assertEqual(
+            get_cached_board_lists(key=another_board_cache_key),
+            ["another-board-cache"],
+        )
+
+
+    def test_create_invalidates_board_list_cache(self):
+        self._prime_caches()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            create_board_list(
+                board=self.board,
+                actor=self.owner,
+                name="Testing",
+            )
+
+        self._assert_board_cache_invalidated()
+
+    def test_update_invalidates_board_list_cache(self):
+        self._prime_caches()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            update_board_list(
+                board_list=self.board_list,
+                actor=self.owner,
+                name="Backlog",
+            )
+
+        self._assert_board_cache_invalidated()
+
+    def test_reorder_invalidates_board_list_cache(self):
+        self._prime_caches()
+
+        lists = list(
+            BoardList.objects.filter(board=self.board).order_by("position")
+        )
+
+        with self.captureOnCommitCallbacks(execute=True):
+            reorder_board_lists(
+                board=self.board,
+                actor=self.owner,
+                ordered_list_ids=[item.pk for item in reversed(lists)],
+            )
+
+        self._assert_board_cache_invalidated()
+
+    def test_archive_invalidates_board_list_cache(self):
+        self._prime_caches()
+
+        extra_list = create_board_list(
+            board=self.board,
+            actor=self.owner,
+            name="Testing",
+        )
+
+        self._prime_caches()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            archive_board_list(
+                board_list=extra_list,
+                actor=self.owner,
+            )
+
+        self._assert_board_cache_invalidated()
+
+    def test_unarchive_invalidates_board_list_cache(self):
+        self.board_list.is_archived = True
+        self.board_list.save(
+            update_fields=["is_archived", "updated_at"]
+        )
+        self._prime_caches()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            unarchive_board_list(
+                board_list=self.board_list,
+                actor=self.owner,
+            )
+
+        self._assert_board_cache_invalidated()
+
+    def test_delete_invalidates_board_list_cache(self):
+        extra_list = create_board_list(
+            board=self.board,
+            actor=self.owner,
+            name="Testing",
+        )
+        self._prime_caches()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            delete_board_list(
+                board_list=extra_list,
+                actor=self.owner,
+            )
+
+        self._assert_board_cache_invalidated()
+
+    def test_restore_invalidates_board_list_cache(self):
+        extra_list = create_board_list(
+            board=self.board,
+            actor=self.owner,
+            name="Testing",
+        )
+        extra_list.soft_delete()
+        self._prime_caches()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            restore_board_list(
+                board_list=extra_list,
+                actor=self.owner,
+            )
+
+        self._assert_board_cache_invalidated()
