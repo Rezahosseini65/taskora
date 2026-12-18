@@ -1,6 +1,7 @@
 from django.core.exceptions import ValidationError
 from django.db import transaction, IntegrityError
-from django.db.models import Max
+from django.contrib.postgres.aggregates import ArrayAgg
+from django.db.models import Max, Q
 
 from apps.boards.models import Board
 from apps.organizations.models import (
@@ -344,10 +345,14 @@ def reorder_board_lists(*, board, actor, ordered_list_ids):
     _require_board_list_manager(workspace=workspace, actor=actor)
 
     if not ordered_list_ids:
-        raise ValidationError("The ordered list of board lists cannot be empty.")
+        raise ValidationError(
+            "The ordered list of board lists cannot be empty."
+        )
 
     if len(ordered_list_ids) != len(set(ordered_list_ids)):
-        raise ValidationError("Duplicate board list IDs are not allowed.")
+        raise ValidationError(
+            "Duplicate board list IDs are not allowed."
+        )
 
     board_lists = list(
         BoardList.objects.select_for_update()
@@ -363,43 +368,58 @@ def reorder_board_lists(*, board, actor, ordered_list_ids):
             "The ordered list must contain all active board lists exactly once."
         )
 
-    # Keep positions belonging to soft-deleted lists reserved.
+    # Fetch maximum and reserved positions in one query.
+    position_data = (
+        BoardList.all_objects
+        .filter(board=board)
+        .aggregate(
+            max_position=Max("position"),
+            reserved_positions=ArrayAgg(
+                "position",
+                filter=Q(deleted_at__isnull=False),
+            ),
+        )
+    )
+
+    max_position = position_data["max_position"] or 0
     reserved_positions = set(
-        BoardList.all_objects.filter(
-            board=board,
-            deleted_at__isnull=False,
-        ).values_list("position", flat=True)
+        position_data["reserved_positions"] or []
     )
 
     # Move active lists temporarily above every currently used position.
-    max_position = (
-        BoardList.all_objects.filter(board=board)
-        .aggregate(max_position=Max("position"))["max_position"]
-        or 0
-    )
     position_offset = max_position + len(board_lists) + 1
 
     for index, board_list in enumerate(board_lists, start=1):
         board_list.position = position_offset + index
 
-    BoardList.objects.bulk_update(board_lists, ["position"])
+    BoardList.objects.bulk_update(
+        board_lists,
+        ["position"],
+    )
 
-    board_lists_by_id = {item.pk: item for item in board_lists}
+    board_lists_by_id = {
+        item.pk: item
+        for item in board_lists
+    }
+
     reordered_lists = []
-
-    # Assign the requested order while skipping reserved positions.
     next_position = 1
 
+    # Assign positions while preserving soft-deleted positions.
     for board_list_id in ordered_list_ids:
         while next_position in reserved_positions:
             next_position += 1
 
         board_list = board_lists_by_id[board_list_id]
         board_list.position = next_position
+
         reordered_lists.append(board_list)
         next_position += 1
 
-    BoardList.objects.bulk_update(reordered_lists, ["position"])
+    BoardList.objects.bulk_update(
+        reordered_lists,
+        ["position"],
+    )
 
     invalidate_board_list_collection(board_id=board.pk)
 

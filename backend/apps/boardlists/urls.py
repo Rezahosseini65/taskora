@@ -3,6 +3,7 @@ from django.urls import path
 from .views import (
     BoardListListView,
     BoardListDetailView,
+    BoardListReorderView,
 )
 
 app_name = "boardlists"
@@ -18,5 +19,10 @@ urlpatterns = [
         "<uuid:board_list_id>/",
         BoardListDetailView.as_view(),
         name="board-list-detail",
+    ),
+    path(
+        "boards/<uuid:board_id>/reorder/",
+        BoardListReorderView.as_view(),
+        name="board-list-reorder",
     ),
 ]

@@ -606,6 +606,26 @@ class ReorderBoardListTests(BoardListServiceTestCase):
         self.assertEqual(self.done.position, 2)
         self.assertEqual(self.in_progress.position, 3)
 
+    def test_reordering_with_same_order_preserves_positions(self):
+        reordered = reorder_board_lists(
+            board=self.board,
+            actor=self.owner,
+            ordered_list_ids=[
+                self.todo.pk,
+                self.in_progress.pk,
+                self.done.pk,
+            ],
+        )
+
+        self.assertEqual(
+            [(item.pk, item.position) for item in reordered],
+            [
+                (self.todo.pk, 1),
+                (self.in_progress.pk, 2),
+                (self.done.pk, 3),
+            ],
+        )
+
 
 class ArchiveBoardListTests(BoardListServiceTestCase):
 

@@ -68,6 +68,9 @@ class BoardListListViewTests(APITestCase):
 
         self.board_list = self.board.lists.get(position=1)
         self.update_url = f"/api/boardlists/{self.board_list.pk}/"
+        self.reorder_url = (
+            f"/api/boardlists/boards/{self.board.pk}/reorder/"
+        )
 
         self.client.force_authenticate(user=self.member)
 
@@ -699,3 +702,380 @@ class BoardListListViewTests(APITestCase):
 
         self.assertNotEqual(old_cache_key, new_cache_key)
         self.assertIsNone(cache.get(new_cache_key))
+
+    # ------------------------------------------------------------------
+    # REORDER tests
+    # ------------------------------------------------------------------
+
+    def test_owner_can_reorder_board_lists(self):
+        self.client.force_authenticate(user=self.owner)
+
+        board_lists = list(
+            self.board.lists.order_by("position")
+        )
+
+        ordered_ids = [
+            str(board_lists[2].pk),
+            str(board_lists[0].pk),
+            str(board_lists[1].pk),
+        ]
+
+        response = self.client.post(
+            self.reorder_url,
+            {"ordered_list_ids": ordered_ids},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+
+        self.assertEqual(
+            [item["id"] for item in response.data],
+            ordered_ids,
+        )
+
+        self.assertEqual(
+            [item["position"] for item in response.data],
+            [1, 2, 3],
+        )
+
+    def test_admin_can_reorder_board_lists(self):
+        admin = User.objects.create_user(
+            email="admin-reorder@example.com",
+            password="TestPassword123!",
+        )
+
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=admin,
+            role=OrganizationRole.MEMBER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        WorkspaceMembership.objects.create(
+            workspace=self.workspace,
+            user=admin,
+            role=WorkspaceRole.ADMIN,
+            status=WorkspaceMembershipStatus.ACTIVE,
+        )
+
+        self.client.force_authenticate(user=admin)
+
+        board_lists = list(
+            self.board.lists.order_by("position")
+        )
+
+        ordered_ids = [
+            str(board_lists[1].pk),
+            str(board_lists[2].pk),
+            str(board_lists[0].pk),
+        ]
+
+        response = self.client.post(
+            self.reorder_url,
+            {"ordered_list_ids": ordered_ids},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+
+    def test_member_cannot_reorder_board_lists(self):
+        board_lists = list(
+            self.board.lists.order_by("position")
+        )
+
+        response = self.client.post(
+            self.reorder_url,
+            {
+                "ordered_list_ids": [
+                    str(item.pk) for item in board_lists
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_unauthenticated_user_cannot_reorder_board_lists(self):
+        self.client.force_authenticate(user=None)
+
+        board_lists = list(
+            self.board.lists.order_by("position")
+        )
+
+        response = self.client.post(
+            self.reorder_url,
+            {
+                "ordered_list_ids": [
+                    str(item.pk) for item in board_lists
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    def test_empty_ordered_list_ids_is_rejected(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.post(
+            self.reorder_url,
+            {"ordered_list_ids": []},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_duplicate_board_list_ids_are_rejected(self):
+        self.client.force_authenticate(user=self.owner)
+
+        board_lists = list(self.board.lists.order_by("position"))
+        first_id = str(board_lists[0].pk)
+
+        response = self.client.post(
+            self.reorder_url,
+            {
+                "ordered_list_ids": [
+                    first_id,
+                    first_id,
+                    str(board_lists[2].pk),
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_incomplete_board_list_ids_are_rejected(self):
+        self.client.force_authenticate(user=self.owner)
+
+        board_lists = list(self.board.lists.order_by("position"))
+
+        response = self.client.post(
+            self.reorder_url,
+            {
+                "ordered_list_ids": [
+                    str(board_lists[0].pk),
+                    str(board_lists[1].pk),
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_board_list_from_another_board_is_rejected(self):
+        self.client.force_authenticate(user=self.owner)
+
+        another_board = create_board(
+            workspace=self.workspace,
+            name="Another Board",
+            created_by=self.owner,
+        )
+
+        another_board_list = another_board.lists.get(position=1)
+        board_lists = list(self.board.lists.order_by("position"))
+
+        response = self.client.post(
+            self.reorder_url,
+            {
+                "ordered_list_ids": [
+                    str(board_lists[0].pk),
+                    str(board_lists[1].pk),
+                    str(another_board_list.pk),
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_board_list_id_is_rejected(self):
+        self.client.force_authenticate(user=self.owner)
+
+        deleted_board_list = self.board.lists.get(position=1)
+        deleted_board_list.soft_delete()
+
+        remaining_lists = list(
+            self.board.lists.order_by("position")
+        )
+
+        response = self.client.post(
+            self.reorder_url,
+            {
+                "ordered_list_ids": [
+                    str(item.pk) for item in remaining_lists
+                ] + [str(deleted_board_list.pk)]
+            },
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_invalid_uuid_is_rejected(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.post(
+            self.reorder_url,
+            {
+                "ordered_list_ids": [
+                    "invalid-uuid",
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_archived_board_cannot_reorder_board_lists(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.board.is_archived = True
+        self.board.save(update_fields=["is_archived"])
+
+        board_lists = list(self.board.lists.order_by("position"))
+
+        response = self.client.post(
+            self.reorder_url,
+            {
+                "ordered_list_ids": [
+                    str(item.pk) for item in reversed(board_lists)
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_workspace_member_cannot_reorder_board_lists(self):
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=self.owner,
+        ).update(status=WorkspaceMembershipStatus.SUSPENDED)
+
+        board_lists = list(self.board.lists.order_by("position"))
+
+        response = self.client.post(
+            self.reorder_url,
+            {
+                "ordered_list_ids": [
+                    str(item.pk) for item in reversed(board_lists)
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_organization_member_cannot_reorder_board_lists(self):
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.owner,
+        ).update(status=OrganizationMembershipStatus.SUSPENDED)
+
+        board_lists = list(self.board.lists.order_by("position"))
+
+        response = self.client.post(
+            self.reorder_url,
+            {
+                "ordered_list_ids": [
+                    str(item.pk) for item in reversed(board_lists)
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_reorder_board_lists_invalidates_cached_collection(self):
+        cache.clear()
+        self.client.force_authenticate(user=self.owner)
+
+        old_cache_key = build_board_list_cache_key(
+            board_id=self.board.pk,
+            user_id=self.owner.pk,
+            organization_id=self.organization.pk,
+            workspace_id=self.workspace.pk,
+        )
+
+        # Populate cache.
+        get_response = self.client.get(self.url)
+
+        self.assertEqual(
+            get_response.status_code,
+            status.HTTP_200_OK,
+        )
+        self.assertIsNotNone(cache.get(old_cache_key))
+
+        board_lists = list(
+            self.board.lists.order_by("position")
+        )
+
+        ordered_ids = [
+            str(item.pk) for item in reversed(board_lists)
+        ]
+
+        # Reorder and execute on_commit callbacks.
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                self.reorder_url,
+                {"ordered_list_ids": ordered_ids},
+                format="json",
+            )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+
+        new_cache_key = build_board_list_cache_key(
+            board_id=self.board.pk,
+            user_id=self.owner.pk,
+            organization_id=self.organization.pk,
+            workspace_id=self.workspace.pk,
+        )
+
+        self.assertNotEqual(old_cache_key, new_cache_key)
+        self.assertIsNone(cache.get(new_cache_key))
+    

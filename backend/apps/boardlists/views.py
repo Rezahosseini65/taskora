@@ -23,11 +23,13 @@ from .serializers import (
     BoardListReadSerializer,
     BoardListCreateSerializer,
     BoardListUpdateSerializer,
+    BoardListReorderSerializer,
 )
 from .services import (
     create_board_list,
     update_board_list,
     get_board_for_board_list_read,
+    reorder_board_lists,
 )
 
 
@@ -180,6 +182,63 @@ class BoardListDetailView(APIView):
             raise ValidationError(exc.messages) from exc
 
         response_serializer = BoardListReadSerializer(board_list)
+
+        return Response(
+            response_serializer.data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class BoardListReorderView(APIView):
+    authentication_classes = [CookieJWTAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        operation_id="board_list_reorder",
+        summary="Reorder board lists",
+        description=(
+            "Reorder all active board lists in a board. "
+            "The actor must be an active organization and workspace "
+            "member with OWNER or ADMIN workspace role. "
+            "All active board list IDs must be provided exactly once."
+        ),
+        request=BoardListReorderSerializer,
+        responses={
+            200: BoardListReadSerializer(many=True),
+            400: OpenApiResponse(
+                description=(
+                    "Invalid list IDs, unavailable board, "
+                    "or insufficient permissions."
+                ),
+            ),
+            401: OpenApiResponse(
+                description="Authentication credentials were not provided or are invalid.",
+            ),
+        },
+        tags=["Board Lists"],
+    )
+    def post(self, request, board_id):
+        serializer = BoardListReorderSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            board_lists = reorder_board_lists(
+                board=Board(pk=board_id),
+                actor=request.user,
+                ordered_list_ids=serializer.validated_data[
+                    "ordered_list_ids"
+                ],
+            )
+        except DjangoValidationError as exc:
+            if hasattr(exc, "message_dict"):
+                raise ValidationError(exc.message_dict) from exc
+
+            raise ValidationError(exc.messages) from exc
+
+        response_serializer = BoardListReadSerializer(
+            board_lists,
+            many=True,
+        )
 
         return Response(
             response_serializer.data,
