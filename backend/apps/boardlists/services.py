@@ -5,12 +5,10 @@ from django.db.models import Max
 from apps.boards.models import Board
 from apps.organizations.models import (
     MembershipStatus as OrganizationMembershipStatus,
-    Organization,
     OrganizationMembership,
 )
 from apps.workspaces.models import (
     MembershipStatus,
-    Workspace,
     WorkspaceMembership,
     WorkspaceRole,
 )
@@ -284,6 +282,11 @@ def update_board_list(
         board_list.pk
     )
 
+    if name is None and description is None and settings is None:
+        raise ValidationError(
+            "At least one field must be provided."
+        )
+
     _require_board_list_manager(
         workspace=workspace,
         actor=actor,
@@ -295,7 +298,14 @@ def update_board_list(
         )
 
     if name is not None:
-        board_list.name = name.strip()
+        name = name.strip()
+
+        if not name:
+            raise ValidationError(
+                {"name": "Board list name cannot be empty."}
+            )
+
+        board_list.name = name
 
     if description is not None:
         board_list.description = description
@@ -303,10 +313,27 @@ def update_board_list(
     if settings is not None:
         board_list.settings = settings
 
-    board_list.full_clean()
-    board_list.save()
+    try:
+        with transaction.atomic():
+            board_list.save()
+    except IntegrityError as exc:
+        cause = exc.__cause__
+        constraint_name = getattr(
+            getattr(cause, "diag", None),
+            "constraint_name",
+            None,
+        )
 
-    invalidate_board_list_collection(board_id=board.pk)
+        if constraint_name == "uq_boardlist_board_name_ci":
+            raise ValidationError(
+                {"name": "A board list with this name already exists."}
+            ) from exc
+
+        raise
+
+    invalidate_board_list_collection(
+        board_id=board.pk
+    )
 
     return board_list
 

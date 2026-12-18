@@ -359,12 +359,54 @@ class UpdateBoardListTests(BoardListServiceTestCase):
             )
 
     def test_duplicate_name_is_rejected(self):
-        with self.assertRaises(ValidationError):
+        with self.assertRaises(ValidationError) as context:
             update_board_list(
                 board_list=self.board_list,
                 actor=self.owner,
-                name="In Progress",
+                name="in progress",
             )
+
+        self.assertIn("name", context.exception.message_dict)
+
+    def test_update_description_without_changing_other_fields(self):
+        original_name = self.board_list.name
+        original_settings = self.board_list.settings
+
+        updated = update_board_list(
+            board_list=self.board_list,
+            actor=self.owner,
+            description="Updated description.",
+        )
+
+        self.assertEqual(updated.description, "Updated description.")
+        self.assertEqual(updated.name, original_name)
+        self.assertEqual(updated.settings, original_settings)
+
+    def test_update_settings_without_changing_other_fields(self):
+        original_name = self.board_list.name
+        original_description = self.board_list.description
+
+        updated = update_board_list(
+            board_list=self.board_list,
+            actor=self.owner,
+            settings={"color": "red"},
+        )
+
+        self.assertEqual(updated.settings, {"color": "red"})
+        self.assertEqual(updated.name, original_name)
+        self.assertEqual(updated.description, original_description)
+
+    def test_update_without_fields_is_rejected(self):
+        with self.assertRaises(ValidationError) as context:
+            update_board_list(
+                board_list=self.board_list,
+                actor=self.owner,
+            )
+
+        self.assertIn(
+            "At least one field must be provided.",
+            str(context.exception),
+        )
 
 
 class ReorderBoardListTests(BoardListServiceTestCase):
