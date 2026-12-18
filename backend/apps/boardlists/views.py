@@ -11,16 +11,22 @@ from drf_spectacular.utils import (
     extend_schema,
 )
 
+from apps.boards.models import Board
 from common.authentication.jwt import CookieJWTAuthentication
-
 from .cache import (
     build_board_list_cache_key,
     cache_board_lists,
     get_cached_board_lists,
 )
 from .models import BoardList
-from .serializers import BoardListReadSerializer
-from .services import get_board_for_board_list_read
+from .serializers import (
+    BoardListReadSerializer,
+    BoardListCreateSerializer,
+)
+from .services import (
+    create_board_list,
+    get_board_for_board_list_read,
+)
 
 
 class BoardListListView(APIView):
@@ -81,3 +87,47 @@ class BoardListListView(APIView):
         )
 
         return Response(response_data, status=status.HTTP_200_OK)
+
+    @extend_schema(
+        operation_id="board_list_create",
+        summary="Create a board list",
+        description=(
+            "Create a board list in the specified board. "
+            "The actor must be an active organization and workspace member "
+            "with OWNER or ADMIN workspace role. "
+            "The position is assigned automatically."
+        ),
+        request=BoardListCreateSerializer,
+        responses={
+            201: BoardListReadSerializer,
+            400: OpenApiResponse(
+                description=(
+                    "Invalid board list data, unavailable board, "
+                    "or insufficient permissions."
+                ),
+            ),
+            401: OpenApiResponse(
+                description="Authentication credentials were not provided or are invalid.",
+            ),
+        },
+        tags=["Board Lists"],
+    )
+    def post(self, request, board_id):
+        serializer = BoardListCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            board_list = create_board_list(
+                board=Board(pk=board_id),
+                actor=request.user,
+                **serializer.validated_data,
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        response_serializer = BoardListReadSerializer(board_list)
+
+        return Response(
+            response_serializer.data,
+            status=status.HTTP_201_CREATED,
+        )

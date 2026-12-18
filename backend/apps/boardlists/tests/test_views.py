@@ -11,12 +11,14 @@ from apps.organizations.models import (
     MembershipPolicy,
     MembershipStatus as OrganizationMembershipStatus,
     OrganizationMembership,
+    OrganizationRole,
 )
 from apps.organizations.services import create_organization, join_organization
 from apps.users.models import User
 from apps.workspaces.models import (
     MembershipStatus as WorkspaceMembershipStatus,
     WorkspaceMembership,
+    WorkspaceRole,
 )
 from apps.workspaces.services import create_workspace, join_workspace
 
@@ -64,7 +66,12 @@ class BoardListListViewTests(APITestCase):
 
         self.url = f"/api/boardlists/boards/{self.board.pk}/"
 
+        # Default actor for read and member-permission tests.
         self.client.force_authenticate(user=self.member)
+
+    # ------------------------------------------------------------------
+    # GET tests
+    # ------------------------------------------------------------------
 
     def test_authenticated_member_can_list_board_lists(self):
         response = self.client.get(self.url)
@@ -141,6 +148,7 @@ class BoardListListViewTests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(len(response.data), 2)
+
         returned_ids = {item["id"] for item in response.data}
         self.assertNotIn(str(board_list.pk), returned_ids)
 
@@ -153,6 +161,9 @@ class BoardListListViewTests(APITestCase):
             [1, 2, 3],
         )
 
+    # ------------------------------------------------------------------
+    # GET cache tests
+    # ------------------------------------------------------------------
 
     def test_first_request_caches_board_lists(self):
         cache.clear()
@@ -168,8 +179,10 @@ class BoardListListViewTests(APITestCase):
             workspace_id=self.workspace.pk,
         )
 
-        self.assertIsNotNone(cache.get(cache_key))
-        self.assertEqual(len(cache.get(cache_key)), 3)
+        cached_data = cache.get(cache_key)
+
+        self.assertIsNotNone(cached_data)
+        self.assertEqual(len(cached_data), 3)
 
     def test_second_request_uses_cached_board_lists(self):
         cache.clear()
@@ -215,5 +228,218 @@ class BoardListListViewTests(APITestCase):
 
         self.assertEqual(
             second_response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    # ------------------------------------------------------------------
+    # POST permission tests
+    # ------------------------------------------------------------------
+
+    def test_owner_can_create_board_list(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.post(
+            self.url,
+            {
+                "name": "Review",
+                "description": "Tasks under review",
+                "settings": {"color": "yellow"},
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["name"], "Review")
+        self.assertEqual(
+            response.data["description"],
+            "Tasks under review",
+        )
+        self.assertEqual(
+            response.data["settings"],
+            {"color": "yellow"},
+        )
+        self.assertEqual(response.data["position"], 4)
+
+    def test_admin_can_create_board_list(self):
+        admin = User.objects.create_user(
+            email="admin-create@example.com",
+            password="TestPassword123!",
+        )
+
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=admin,
+            role=OrganizationRole.MEMBER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        WorkspaceMembership.objects.create(
+            workspace=self.workspace,
+            user=admin,
+            role=WorkspaceRole.ADMIN,
+            status=WorkspaceMembershipStatus.ACTIVE,
+        )
+
+        self.client.force_authenticate(user=admin)
+
+        response = self.client.post(
+            self.url,
+            {"name": "Review"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["name"], "Review")
+
+    def test_member_cannot_create_board_list(self):
+        response = self.client.post(
+            self.url,
+            {"name": "Review"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_unauthenticated_user_cannot_create_board_list(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.client.post(
+            self.url,
+            {"name": "Review"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # ------------------------------------------------------------------
+    # POST validation tests
+    # ------------------------------------------------------------------
+
+    def test_empty_name_is_rejected(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.post(
+            self.url,
+            {"name": "   "},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertIn("name", response.data)
+
+    def test_duplicate_name_is_rejected_case_insensitively(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.post(
+            self.url,
+            {"name": "to do"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_position_is_assigned_automatically(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.post(
+            self.url,
+            {"name": "Review"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["position"], 4)
+
+    def test_optional_fields_use_default_values(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.post(
+            self.url,
+            {"name": "Review"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["description"], "")
+        self.assertEqual(response.data["settings"], {})
+
+    def test_name_longer_than_max_length_is_rejected(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.post(
+            self.url,
+            {"name": "A" * 161},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    # ------------------------------------------------------------------
+    # POST parent access tests
+    # ------------------------------------------------------------------
+
+    def test_archived_board_cannot_accept_new_board_list(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.board.is_archived = True
+        self.board.save(update_fields=["is_archived"])
+
+        response = self.client.post(
+            self.url,
+            {"name": "Review"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_organization_member_cannot_create_board_list(self):
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.member,
+        ).update(status=OrganizationMembershipStatus.SUSPENDED)
+
+        response = self.client.post(
+            self.url,
+            {"name": "Review"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_workspace_member_cannot_create_board_list(self):
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=self.member,
+        ).update(status=WorkspaceMembershipStatus.SUSPENDED)
+
+        response = self.client.post(
+            self.url,
+            {"name": "Review"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
             status.HTTP_400_BAD_REQUEST,
         )

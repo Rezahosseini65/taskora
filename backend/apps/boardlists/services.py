@@ -1,5 +1,5 @@
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import transaction, IntegrityError
 from django.db.models import Max
 
 from apps.boards.models import Board
@@ -20,7 +20,12 @@ from .models import BoardList
 
 def _get_active_board(board_id):
     board = (
-        Board.objects.select_for_update()
+        Board.objects.select_related(
+            "workspace__organization"
+        )
+        .select_for_update(
+            of=("self", "workspace", "workspace__organization")
+        )
         .filter(pk=board_id)
         .first()
     )
@@ -35,24 +40,16 @@ def _get_active_board(board_id):
             "Archived boards cannot be modified."
         )
 
-    workspace = (
-        Workspace.objects.select_for_update()
-        .filter(pk=board.workspace_id)
-        .first()
-    )
+    workspace = board.workspace
 
-    if workspace is None:
+    if workspace.deleted_at is not None:
         raise ValidationError(
             "Workspace does not exist or is deleted."
         )
 
-    organization = (
-        Organization.objects.select_for_update()
-        .filter(pk=workspace.organization_id)
-        .first()
-    )
+    organization = workspace.organization
 
-    if organization is None:
+    if organization.deleted_at is not None:
         raise ValidationError(
             "Parent organization does not exist or is deleted."
         )
@@ -250,8 +247,24 @@ def create_board_list(
         settings={} if settings is None else settings,
     )
 
-    board_list.full_clean()
-    board_list.save()
+    try:
+        with transaction.atomic():
+            board_list.save()
+    except IntegrityError as exc:
+        cause = exc.__cause__
+
+        constraint_name = getattr(
+            getattr(cause, "diag", None),
+            "constraint_name",
+            None,
+        )
+
+        if constraint_name == "uq_boardlist_board_name_ci":
+            raise ValidationError(
+                {"name": "A board list with this name already exists."}
+            ) from exc
+
+        raise
 
     invalidate_board_list_collection(board_id=board.pk)
 

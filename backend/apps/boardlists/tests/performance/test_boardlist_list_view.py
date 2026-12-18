@@ -176,3 +176,85 @@ class BoardListListViewPerformanceTests(APITestCase):
                 f"with board list count: {query_counts}"
             ),
         )
+
+
+    def _measure_create(self, name):
+        self.client.force_authenticate(user=self.owner)
+
+        with CaptureQueriesContext(connection) as queries:
+            started_at = perf_counter()
+
+            response = self.client.post(
+                self.url,
+                {"name": name},
+                format="json",
+            )
+
+            elapsed = perf_counter() - started_at
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_201_CREATED,
+            response.data,
+        )
+
+        return response, queries, elapsed
+
+    def test_create_board_list_query_count(self):
+        _, queries, elapsed = self._measure_create(
+            "Performance create"
+        )
+
+        self._print_queries(
+            "create",
+            queries,
+            elapsed,
+        )
+
+        print(f"Create query count: {len(queries)}")
+
+
+    def test_create_query_count_does_not_grow_with_board_list_count(self):
+        query_counts = {}
+
+        for list_count in (3, 22):
+            if list_count == 22:
+                self._create_board_lists(19)
+
+            self.client.force_authenticate(user=self.owner)
+
+            cache.clear()
+
+            with CaptureQueriesContext(connection) as queries:
+                response = self.client.post(
+                    self.url,
+                    {"name": f"Performance create {list_count}"},
+                    format="json",
+                )
+
+            self.assertEqual(
+                response.status_code,
+                status.HTTP_201_CREATED,
+                response.data,
+            )
+
+            query_counts[list_count] = len(queries)
+
+            self._print_queries(
+                f"create with {list_count + 1} board lists",
+                queries,
+                0,
+            )
+
+        print("\nCreate query count comparison:")
+        for list_count, query_count in query_counts.items():
+            print(f"{list_count + 1} lists: {query_count} queries")
+
+        self.assertEqual(
+            query_counts[3],
+            query_counts[22],
+            msg=(
+                "Create query count should not grow with board list count: "
+                f"{query_counts}"
+            ),
+        )
