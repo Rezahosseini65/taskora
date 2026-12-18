@@ -22,9 +22,11 @@ from .models import BoardList
 from .serializers import (
     BoardListReadSerializer,
     BoardListCreateSerializer,
+    BoardListUpdateSerializer,
 )
 from .services import (
     create_board_list,
+    update_board_list,
     get_board_for_board_list_read,
 )
 
@@ -130,4 +132,56 @@ class BoardListListView(APIView):
         return Response(
             response_serializer.data,
             status=status.HTTP_201_CREATED,
+        )
+
+
+class BoardListDetailView(APIView):
+    authentication_classes = [CookieJWTAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        operation_id="board_list_update",
+        summary="Update a board list",
+        description=(
+            "Update a board list. "
+            "The actor must be an active organization and workspace member "
+            "with OWNER or ADMIN workspace role. "
+            "Archived board lists cannot be modified."
+        ),
+        request=BoardListUpdateSerializer,
+        responses={
+            200: BoardListReadSerializer,
+            400: OpenApiResponse(
+                description=(
+                    "Invalid board list data, unavailable board list, "
+                    "or insufficient permissions."
+                ),
+            ),
+            401: OpenApiResponse(
+                description="Authentication credentials were not provided or are invalid.",
+            ),
+        },
+        tags=["Board Lists"],
+    )
+    def patch(self, request, board_list_id):
+        serializer = BoardListUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            board_list = update_board_list(
+                board_list=BoardList(pk=board_list_id),
+                actor=request.user,
+                **serializer.validated_data,
+            )
+        except DjangoValidationError as exc:
+            if hasattr(exc, "message_dict"):
+                raise ValidationError(exc.message_dict) from exc
+
+            raise ValidationError(exc.messages) from exc
+
+        response_serializer = BoardListReadSerializer(board_list)
+
+        return Response(
+            response_serializer.data,
+            status=status.HTTP_200_OK,
         )

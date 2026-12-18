@@ -66,7 +66,9 @@ class BoardListListViewTests(APITestCase):
 
         self.url = f"/api/boardlists/boards/{self.board.pk}/"
 
-        # Default actor for read and member-permission tests.
+        self.board_list = self.board.lists.get(position=1)
+        self.update_url = f"/api/boardlists/{self.board_list.pk}/"
+
         self.client.force_authenticate(user=self.member)
 
     # ------------------------------------------------------------------
@@ -443,3 +445,257 @@ class BoardListListViewTests(APITestCase):
             response.status_code,
             status.HTTP_400_BAD_REQUEST,
         )
+
+    # ------------------------------------------------------------------
+    # UPDATE tests
+    # ------------------------------------------------------------------
+
+    def test_owner_can_update_board_list(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.update_url,
+            {"name": "Backlog"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["name"], "Backlog")
+
+
+    def test_admin_can_update_board_list(self):
+        admin = User.objects.create_user(
+            email="admin-update@example.com",
+            password="TestPassword123!",
+        )
+
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=admin,
+            role=OrganizationRole.MEMBER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        WorkspaceMembership.objects.create(
+            workspace=self.workspace,
+            user=admin,
+            role=WorkspaceRole.ADMIN,
+            status=WorkspaceMembershipStatus.ACTIVE,
+        )
+
+        self.client.force_authenticate(user=admin)
+
+        response = self.client.patch(
+            self.update_url,
+            {"name": "Review"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["name"], "Review")
+
+
+    def test_member_cannot_update_board_list(self):
+        response = self.client.patch(
+            self.update_url,
+            {"name": "Backlog"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+
+    def test_unauthenticated_user_cannot_update_board_list(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.client.patch(
+            self.update_url,
+            {"name": "Backlog"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    def test_empty_name_is_rejected_on_update(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.update_url,
+            {"name": "   "},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertIn("name", response.data)
+
+
+    def test_duplicate_name_is_rejected_case_insensitively(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.update_url,
+            {"name": "in progress"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertIn("name", response.data)
+
+
+    def test_empty_update_request_is_rejected(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.update_url,
+            {},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+
+    def test_name_longer_than_max_length_is_rejected_on_update(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.update_url,
+            {"name": "A" * 161},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_archived_board_list_cannot_be_updated(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.board_list.is_archived = True
+        self.board_list.save(update_fields=["is_archived", "updated_at"])
+
+        response = self.client.patch(
+            self.update_url,
+            {"name": "Backlog"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+
+    def test_deleted_board_list_cannot_be_updated(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.board_list.soft_delete()
+
+        response = self.client.patch(
+            self.update_url,
+            {"name": "Backlog"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+
+    def test_archived_board_cannot_accept_board_list_updates(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.board.is_archived = True
+        self.board.save(update_fields=["is_archived"])
+
+        response = self.client.patch(
+            self.update_url,
+            {"name": "Backlog"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+
+    def test_suspended_workspace_member_cannot_update_board_list(self):
+        self.client.force_authenticate(user=self.owner)
+
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=self.owner,
+        ).update(status=WorkspaceMembershipStatus.SUSPENDED)
+
+        response = self.client.patch(
+            self.update_url,
+            {"name": "Backlog"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_update_board_list_invalidates_cached_collection(self):
+        cache.clear()
+        self.client.force_authenticate(user=self.owner)
+
+        old_cache_key = build_board_list_cache_key(
+            board_id=self.board.pk,
+            user_id=self.owner.pk,
+            organization_id=self.organization.pk,
+            workspace_id=self.workspace.pk,
+        )
+
+        # Populate cache.
+        get_response = self.client.get(self.url)
+        self.assertEqual(get_response.status_code, status.HTTP_200_OK)
+
+        old_cache_key = build_board_list_cache_key(
+            board_id=self.board.pk,
+            user_id=self.owner.pk,
+            organization_id=self.organization.pk,
+            workspace_id=self.workspace.pk,
+        )
+
+        self.assertIsNotNone(cache.get(old_cache_key))
+
+        # Update board list.
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.patch(
+                self.update_url,
+                {"name": "Updated List"},
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        # Versioned cache key must change.
+        new_cache_key = build_board_list_cache_key(
+            board_id=self.board.pk,
+            user_id=self.owner.pk,
+            organization_id=self.organization.pk,
+            workspace_id=self.workspace.pk,
+        )
+
+        self.assertNotEqual(old_cache_key, new_cache_key)
+        self.assertIsNone(cache.get(new_cache_key))
