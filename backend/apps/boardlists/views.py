@@ -31,6 +31,7 @@ from .services import (
     get_board_for_board_list_read,
     reorder_board_lists,
     delete_board_list,
+    archive_board_list,
 )
 
 
@@ -276,5 +277,49 @@ class BoardListReorderView(APIView):
 
         return Response(
             response_serializer.data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class BoardListArchiveView(APIView):
+    authentication_classes = [CookieJWTAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        operation_id="board_list_archive",
+        summary="Archive a board list",
+        description=(
+            "Archive a board list. "
+            "The actor must be an active organization and workspace "
+            "member with OWNER or ADMIN workspace role. "
+            "A board must retain at least 3 non-archived lists."
+        ),
+        responses={
+            200: BoardListReadSerializer,
+            400: OpenApiResponse(
+                description="Unavailable board list or insufficient permissions."
+            ),
+            401: OpenApiResponse(
+                description="Authentication credentials were not provided or are invalid."
+            ),
+        },
+        tags=["Board Lists"],
+    )
+    def post(self, request, board_list_id):
+        try:
+            board_list = archive_board_list(
+                board_list=BoardList(pk=board_list_id),
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
+            if hasattr(exc, "message_dict"):
+                raise ValidationError(exc.message_dict) from exc
+
+            raise ValidationError(exc.messages) from exc
+
+        serializer = BoardListReadSerializer(board_list)
+
+        return Response(
+            serializer.data,
             status=status.HTTP_200_OK,
         )
