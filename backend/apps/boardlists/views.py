@@ -30,6 +30,7 @@ from .services import (
     update_board_list,
     get_board_for_board_list_read,
     reorder_board_lists,
+    delete_board_list,
 )
 
 
@@ -188,6 +189,39 @@ class BoardListDetailView(APIView):
             status=status.HTTP_200_OK,
         )
 
+    @extend_schema(
+        operation_id="board_list_delete",
+        summary="Delete a board list",
+        description=(
+            "Soft delete a board list. "
+            "The actor must be an active organization and workspace "
+            "member with OWNER or ADMIN workspace role. "
+            "A board must retain at least 3 non-archived lists."
+        ),
+        responses={
+            204: OpenApiResponse(description="Board list deleted successfully."),
+            400: OpenApiResponse(
+                description="Unavailable board list or insufficient permissions."
+            ),
+            401: OpenApiResponse(
+                description="Authentication credentials were not provided or are invalid."
+            ),
+        },
+        tags=["Board Lists"],
+    )
+    def delete(self, request, board_list_id):
+        try:
+            delete_board_list(
+                board_list=BoardList(pk=board_list_id),
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
+            if hasattr(exc, "message_dict"):
+                raise ValidationError(exc.message_dict) from exc
+
+            raise ValidationError(exc.messages) from exc
+
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 class BoardListReorderView(APIView):
     authentication_classes = [CookieJWTAuthentication]

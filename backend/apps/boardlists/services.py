@@ -583,7 +583,8 @@ def delete_board_list(*, board_list, actor):
         )
     )
 
-    _require_minimum_active_lists(board=board)
+    if not board_list.is_archived:
+        _require_minimum_active_lists(board=board)
 
     board_list.soft_delete()
 
@@ -629,7 +630,6 @@ def restore_board_list(*, board_list, actor):
         )
 
     board_list.deleted_at = None
-    board_list.full_clean()
     board_list.save(
         update_fields=["deleted_at", "updated_at"]
     )
