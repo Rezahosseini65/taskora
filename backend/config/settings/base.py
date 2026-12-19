@@ -37,6 +37,8 @@ LOCAL_APPS = [
     "apps.organizations.apps.OrganizationsConfig",
     "apps.workspaces.apps.WorkspacesConfig",
     "apps.boards.apps.BoardsConfig",
+    "apps.boardlists.apps.BoardlistsConfig",
+    "apps.tasks.apps.TasksConfig",
 ]
 
 THIRD_PARTY_APPS = [
