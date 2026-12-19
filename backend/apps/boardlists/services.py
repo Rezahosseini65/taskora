@@ -1,26 +1,40 @@
+from django.contrib.postgres.aggregates import ArrayAgg
 from django.core.exceptions import ValidationError
-from django.db import transaction
-from django.db.models import Max
+from django.db import IntegrityError, transaction
+from django.db.models import Max, Q
 
 from apps.boards.models import Board
 from apps.organizations.models import (
     MembershipStatus as OrganizationMembershipStatus,
-    Organization,
     OrganizationMembership,
 )
 from apps.workspaces.models import (
     MembershipStatus,
-    Workspace,
     WorkspaceMembership,
     WorkspaceRole,
 )
 
+from .cache import invalidate_board_list_collection
 from .models import BoardList
 
 
+# ---------------------------------------------------------------------
+# Board and membership helpers
+# ---------------------------------------------------------------------
+
 def _get_active_board(board_id):
+    """
+    Lock the board and its parent hierarchy.
+
+    Lock order:
+        Board -> Workspace -> Organization
+    """
     board = (
-        Board.objects.select_for_update()
+        Board.objects
+        .select_related("workspace__organization")
+        .select_for_update(
+            of=("self", "workspace", "workspace__organization")
+        )
         .filter(pk=board_id)
         .first()
     )
@@ -35,24 +49,16 @@ def _get_active_board(board_id):
             "Archived boards cannot be modified."
         )
 
-    workspace = (
-        Workspace.objects.select_for_update()
-        .filter(pk=board.workspace_id)
-        .first()
-    )
+    workspace = board.workspace
 
-    if workspace is None:
+    if workspace.deleted_at is not None:
         raise ValidationError(
             "Workspace does not exist or is deleted."
         )
 
-    organization = (
-        Organization.objects.select_for_update()
-        .filter(pk=workspace.organization_id)
-        .first()
-    )
+    organization = workspace.organization
 
-    if organization is None:
+    if organization.deleted_at is not None:
         raise ValidationError(
             "Parent organization does not exist or is deleted."
         )
@@ -61,8 +67,15 @@ def _get_active_board(board_id):
 
 
 def _get_board_list_membership(*, workspace, actor):
+    """
+    Lock and validate both membership records.
+
+    Lock order:
+        OrganizationMembership -> WorkspaceMembership
+    """
     organization_membership = (
-        OrganizationMembership.objects.select_for_update()
+        OrganizationMembership.objects
+        .select_for_update()
         .filter(
             organization_id=workspace.organization_id,
             user=actor,
@@ -76,8 +89,9 @@ def _get_board_list_membership(*, workspace, actor):
             "You must be an active member of the parent organization."
         )
 
-    membership = (
-        WorkspaceMembership.objects.select_for_update()
+    workspace_membership = (
+        WorkspaceMembership.objects
+        .select_for_update()
         .filter(
             workspace=workspace,
             user=actor,
@@ -86,12 +100,12 @@ def _get_board_list_membership(*, workspace, actor):
         .first()
     )
 
-    if membership is None:
+    if workspace_membership is None:
         raise ValidationError(
             "You must be an active member of this workspace."
         )
 
-    return membership
+    return workspace_membership
 
 
 def _require_board_list_manager(*, workspace, actor):
@@ -111,10 +125,53 @@ def _require_board_list_manager(*, workspace, actor):
     return membership
 
 
-def _get_active_board_list(board_list_id):
-    board_list = (
-        BoardList.objects.select_for_update()
+def _get_board_id_for_board_list(board_list_id):
+    """
+    Read board_id without locking the BoardList.
+
+    The Board is locked before the BoardList in every write operation.
+    """
+    board_id = (
+        BoardList.all_objects
         .filter(pk=board_list_id)
+        .values_list("board_id", flat=True)
+        .first()
+    )
+
+    if board_id is None:
+        raise ValidationError(
+            "Board list does not exist or is deleted."
+        )
+
+    return board_id
+
+
+def _get_active_board_list_for_manager(*, board_list_id, actor):
+    """
+    Resolve and lock an active BoardList using the common lock order.
+
+    Lock order:
+        Board hierarchy
+        -> OrganizationMembership
+        -> WorkspaceMembership
+        -> BoardList
+    """
+    board_id = _get_board_id_for_board_list(board_list_id)
+
+    board, workspace = _get_active_board(board_id)
+
+    _require_board_list_manager(
+        workspace=workspace,
+        actor=actor,
+    )
+
+    board_list = (
+        BoardList.objects
+        .select_for_update()
+        .filter(
+            pk=board_list_id,
+            board_id=board.pk,
+        )
         .first()
     )
 
@@ -122,10 +179,6 @@ def _get_active_board_list(board_list_id):
         raise ValidationError(
             "Board list does not exist or is deleted."
         )
-
-    board, workspace = _get_active_board(
-        board_list.board_id
-    )
 
     return board_list, board, workspace
 
@@ -141,16 +194,95 @@ def _get_next_position(*, board):
 
 
 def _require_minimum_active_lists(*, board):
-    active_count = BoardList.objects.filter(
-        board=board,
-        is_archived=False,
-    ).count()
+    active_count = (
+        BoardList.objects
+        .filter(
+            board=board,
+            is_archived=False,
+        )
+        .count()
+    )
 
     if active_count <= 3:
         raise ValidationError(
             "A board must have at least 3 active lists."
         )
 
+
+# ---------------------------------------------------------------------
+# Read access
+# ---------------------------------------------------------------------
+
+def get_board_for_board_list_read(*, board_id, actor):
+    """
+    Validate read access without acquiring write locks.
+    """
+    board = (
+        Board.objects
+        .select_related("workspace__organization")
+        .filter(pk=board_id)
+        .first()
+    )
+
+    if board is None:
+        raise ValidationError(
+            "Board does not exist or is deleted."
+        )
+
+    workspace = board.workspace
+    organization = workspace.organization
+
+    if board.is_archived:
+        raise ValidationError(
+            "Archived boards are unavailable."
+        )
+
+    if workspace.deleted_at is not None:
+        raise ValidationError(
+            "Workspace does not exist or is deleted."
+        )
+
+    if organization.deleted_at is not None:
+        raise ValidationError(
+            "Parent organization does not exist or is deleted."
+        )
+
+    has_active_organization_membership = (
+        OrganizationMembership.objects
+        .filter(
+            organization=organization,
+            user=actor,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+        .exists()
+    )
+
+    if not has_active_organization_membership:
+        raise ValidationError(
+            "You must be an active member of the parent organization."
+        )
+
+    has_active_workspace_membership = (
+        WorkspaceMembership.objects
+        .filter(
+            workspace=workspace,
+            user=actor,
+            status=MembershipStatus.ACTIVE,
+        )
+        .exists()
+    )
+
+    if not has_active_workspace_membership:
+        raise ValidationError(
+            "You must be an active member of this workspace."
+        )
+
+    return board
+
+
+# ---------------------------------------------------------------------
+# Create
+# ---------------------------------------------------------------------
 
 @transaction.atomic
 def create_board_list(
@@ -190,11 +322,33 @@ def create_board_list(
         settings={} if settings is None else settings,
     )
 
-    board_list.full_clean()
-    board_list.save()
+    try:
+        with transaction.atomic():
+            board_list.save()
+    except IntegrityError as exc:
+        cause = exc.__cause__
+
+        constraint_name = getattr(
+            getattr(cause, "diag", None),
+            "constraint_name",
+            None,
+        )
+
+        if constraint_name == "uq_boardlist_board_name_ci":
+            raise ValidationError(
+                {"name": "A board list with this name already exists."}
+            ) from exc
+
+        raise
+
+    invalidate_board_list_collection(board_id=board.pk)
 
     return board_list
 
+
+# ---------------------------------------------------------------------
+# Update
+# ---------------------------------------------------------------------
 
 @transaction.atomic
 def update_board_list(
@@ -205,13 +359,16 @@ def update_board_list(
     description=None,
     settings=None,
 ):
-    board_list, board, workspace = _get_active_board_list(
-        board_list.pk
-    )
+    if name is None and description is None and settings is None:
+        raise ValidationError(
+            "At least one field must be provided."
+        )
 
-    _require_board_list_manager(
-        workspace=workspace,
-        actor=actor,
+    board_list, board, workspace = (
+        _get_active_board_list_for_manager(
+            board_list_id=board_list.pk,
+            actor=actor,
+        )
     )
 
     if board_list.is_archived:
@@ -220,7 +377,14 @@ def update_board_list(
         )
 
     if name is not None:
-        board_list.name = name.strip()
+        name = name.strip()
+
+        if not name:
+            raise ValidationError(
+                {"name": "Board list name cannot be empty."}
+            )
+
+        board_list.name = name
 
     if description is not None:
         board_list.description = description
@@ -228,25 +392,56 @@ def update_board_list(
     if settings is not None:
         board_list.settings = settings
 
-    board_list.full_clean()
-    board_list.save()
+    try:
+        with transaction.atomic():
+            board_list.save()
+    except IntegrityError as exc:
+        cause = exc.__cause__
+
+        constraint_name = getattr(
+            getattr(cause, "diag", None),
+            "constraint_name",
+            None,
+        )
+
+        if constraint_name == "uq_boardlist_board_name_ci":
+            raise ValidationError(
+                {"name": "A board list with this name already exists."}
+            ) from exc
+
+        raise
+
+    invalidate_board_list_collection(board_id=board.pk)
 
     return board_list
 
 
+# ---------------------------------------------------------------------
+# Reorder
+# ---------------------------------------------------------------------
+
 @transaction.atomic
 def reorder_board_lists(*, board, actor, ordered_list_ids):
     board, workspace = _get_active_board(board.pk)
-    _require_board_list_manager(workspace=workspace, actor=actor)
+
+    _require_board_list_manager(
+        workspace=workspace,
+        actor=actor,
+    )
 
     if not ordered_list_ids:
-        raise ValidationError("The ordered list of board lists cannot be empty.")
+        raise ValidationError(
+            "The ordered list of board lists cannot be empty."
+        )
 
     if len(ordered_list_ids) != len(set(ordered_list_ids)):
-        raise ValidationError("Duplicate board list IDs are not allowed.")
+        raise ValidationError(
+            "Duplicate board list IDs are not allowed."
+        )
 
     board_lists = list(
-        BoardList.objects.select_for_update()
+        BoardList.objects
+        .select_for_update()
         .filter(board=board)
         .order_by("position")
     )
@@ -259,56 +454,75 @@ def reorder_board_lists(*, board, actor, ordered_list_ids):
             "The ordered list must contain all active board lists exactly once."
         )
 
-    # Keep positions belonging to soft-deleted lists reserved.
-    reserved_positions = set(
-        BoardList.all_objects.filter(
-            board=board,
-            deleted_at__isnull=False,
-        ).values_list("position", flat=True)
+    position_data = (
+        BoardList.all_objects
+        .filter(board=board)
+        .aggregate(
+            max_position=Max("position"),
+            reserved_positions=ArrayAgg(
+                "position",
+                filter=Q(deleted_at__isnull=False),
+            ),
+        )
     )
 
-    # Move active lists temporarily above every currently used position.
-    max_position = (
-        BoardList.all_objects.filter(board=board)
-        .aggregate(max_position=Max("position"))["max_position"]
-        or 0
+    max_position = position_data["max_position"] or 0
+
+    reserved_positions = set(
+        position_data["reserved_positions"] or []
     )
+
+    # Move active lists temporarily above every used position.
     position_offset = max_position + len(board_lists) + 1
 
     for index, board_list in enumerate(board_lists, start=1):
         board_list.position = position_offset + index
 
-    BoardList.objects.bulk_update(board_lists, ["position"])
+    BoardList.objects.bulk_update(
+        board_lists,
+        ["position"],
+    )
 
-    board_lists_by_id = {item.pk: item for item in board_lists}
+    board_lists_by_id = {
+        item.pk: item
+        for item in board_lists
+    }
+
     reordered_lists = []
-
-    # Assign the requested order while skipping reserved positions.
     next_position = 1
 
+    # Preserve positions reserved by soft-deleted lists.
     for board_list_id in ordered_list_ids:
         while next_position in reserved_positions:
             next_position += 1
 
         board_list = board_lists_by_id[board_list_id]
         board_list.position = next_position
+
         reordered_lists.append(board_list)
         next_position += 1
 
-    BoardList.objects.bulk_update(reordered_lists, ["position"])
+    BoardList.objects.bulk_update(
+        reordered_lists,
+        ["position"],
+    )
+
+    invalidate_board_list_collection(board_id=board.pk)
 
     return reordered_lists
 
 
+# ---------------------------------------------------------------------
+# Archive
+# ---------------------------------------------------------------------
+
 @transaction.atomic
 def archive_board_list(*, board_list, actor):
-    board_list, board, workspace = _get_active_board_list(
-        board_list.pk
-    )
-
-    _require_board_list_manager(
-        workspace=workspace,
-        actor=actor,
+    board_list, board, workspace = (
+        _get_active_board_list_for_manager(
+            board_list_id=board_list.pk,
+            actor=actor,
+        )
     )
 
     if board_list.is_archived:
@@ -323,49 +537,90 @@ def archive_board_list(*, board_list, actor):
         update_fields=["is_archived", "updated_at"]
     )
 
+    invalidate_board_list_collection(board_id=board.pk)
+
     return board_list
 
+
+# ---------------------------------------------------------------------
+# Unarchive
+# ---------------------------------------------------------------------
 
 @transaction.atomic
 def unarchive_board_list(*, board_list, actor):
-    board_list, board, workspace = _get_active_board_list(board_list.pk)
-
-    _require_board_list_manager(
-        workspace=workspace,
-        actor=actor,
+    board_list, board, workspace = (
+        _get_active_board_list_for_manager(
+            board_list_id=board_list.pk,
+            actor=actor,
+        )
     )
 
     if not board_list.is_archived:
-        raise ValidationError("Board list is not archived.")
+        raise ValidationError(
+            "Board list is not archived."
+        )
 
     board_list.is_archived = False
-    board_list.save(update_fields=["is_archived", "updated_at"])
+    board_list.save(
+        update_fields=["is_archived", "updated_at"]
+    )
+
+    invalidate_board_list_collection(board_id=board.pk)
 
     return board_list
 
 
+# ---------------------------------------------------------------------
+# Delete
+# ---------------------------------------------------------------------
+
 @transaction.atomic
 def delete_board_list(*, board_list, actor):
-    board_list, board, workspace = _get_active_board_list(board_list.pk)
+    board_list, board, workspace = (
+        _get_active_board_list_for_manager(
+            board_list_id=board_list.pk,
+            actor=actor,
+        )
+    )
+
+    if not board_list.is_archived:
+        _require_minimum_active_lists(board=board)
+
+    board_list.soft_delete()
+
+    invalidate_board_list_collection(board_id=board.pk)
+
+    return board_list
+
+
+# ---------------------------------------------------------------------
+# Restore
+# ---------------------------------------------------------------------
+
+@transaction.atomic
+def restore_board_list(*, board_list, actor):
+    board_list_id = board_list.pk
+
+    # Read board_id without locking the deleted BoardList.
+    board_id = _get_board_id_for_board_list(board_list_id)
+
+    # Acquire parent locks first.
+    board, workspace = _get_active_board(board_id)
 
     _require_board_list_manager(
         workspace=workspace,
         actor=actor,
     )
 
-    _require_minimum_active_lists(board=board)
-
-    board_list.soft_delete()
-
-    return board_list
-
-
-@transaction.atomic
-def restore_board_list(*, board_list, actor):
+    # Lock the deleted BoardList only after parent and membership locks.
     board_list = (
         BoardList.all_objects
         .select_for_update()
-        .filter(pk=board_list.pk, deleted_at__isnull=False)
+        .filter(
+            pk=board_list_id,
+            board_id=board.pk,
+            deleted_at__isnull=False,
+        )
         .first()
     )
 
@@ -374,17 +629,30 @@ def restore_board_list(*, board_list, actor):
             "Board list does not exist or is not deleted."
         )
 
-    board, workspace = _get_active_board(board_list.board_id)
-
-    _require_board_list_manager(
-        workspace=workspace,
-        actor=actor,
-    )
-
     board_list.deleted_at = None
-    board_list.full_clean()
-    board_list.save(
-        update_fields=["deleted_at", "updated_at"]
-    )
+
+    try:
+        with transaction.atomic():
+            board_list.save(
+                update_fields=["deleted_at", "updated_at"]
+            )
+    except IntegrityError as exc:
+        cause = exc.__cause__
+
+        if (
+            getattr(
+                getattr(cause, "diag", None),
+                "constraint_name",
+                None,
+            )
+            == "uq_boardlist_board_name_ci"
+        ):
+            raise ValidationError({
+                "name": "A board list with this name already exists."
+            }) from exc
+
+        raise
+
+    invalidate_board_list_collection(board_id=board.pk)
 
     return board_list
