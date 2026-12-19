@@ -78,6 +78,9 @@ class BoardListListViewTests(APITestCase):
         self.unarchive_url = (
             f"/api/boardlists/{self.board_list.pk}/unarchive/"
         )
+        self.restore_url = (
+            f"/api/boardlists/{self.board_list.pk}/restore/"
+        )
 
         self.client.force_authenticate(user=self.member)
 
@@ -1745,6 +1748,231 @@ class BoardListListViewTests(APITestCase):
 
         with self.captureOnCommitCallbacks(execute=True):
             response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+
+        new_cache_key = build_board_list_cache_key(
+            board_id=self.board.pk,
+            user_id=self.owner.pk,
+            organization_id=self.organization.pk,
+            workspace_id=self.workspace.pk,
+        )
+
+        self.assertNotEqual(old_cache_key, new_cache_key)
+        self.assertIsNone(cache.get(new_cache_key))
+
+
+    # ------------------------------------------------------------------
+    # RESTORE tests
+    # ------------------------------------------------------------------
+
+    def test_owner_can_restore_board_list(self):
+        self.client.force_authenticate(user=self.owner)
+        self.board_list.soft_delete()
+
+        response = self.client.post(self.restore_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+
+        self.board_list.refresh_from_db()
+
+        self.assertIsNone(self.board_list.deleted_at)
+        self.assertTrue(
+            BoardList.objects.filter(pk=self.board_list.pk).exists()
+        )
+
+    def test_admin_can_restore_board_list(self):
+        self.board_list.soft_delete()
+
+        admin = User.objects.create_user(
+            email="admin-restore@example.com",
+            password="TestPassword123!",
+        )
+
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=admin,
+            role=OrganizationRole.MEMBER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        WorkspaceMembership.objects.create(
+            workspace=self.workspace,
+            user=admin,
+            role=WorkspaceRole.ADMIN,
+            status=WorkspaceMembershipStatus.ACTIVE,
+        )
+
+        self.client.force_authenticate(user=admin)
+
+        response = self.client.post(self.restore_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+
+
+    def test_member_cannot_restore_board_list(self):
+        self.board_list.soft_delete()
+
+        self.client.force_authenticate(user=self.member)
+
+        response = self.client.post(self.restore_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+
+    def test_unauthenticated_user_cannot_restore_board_list(self):
+        self.client.force_authenticate(user=None)
+
+        self.board_list.soft_delete()
+
+        response = self.client.post(self.restore_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+
+    def test_active_board_list_cannot_be_restored(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.post(self.restore_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+
+    def test_deleted_board_list_cannot_be_restored_when_board_is_archived(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.board_list.soft_delete()
+
+        self.board.is_archived = True
+        self.board.save(update_fields=["is_archived"])
+
+        response = self.client.post(self.restore_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+
+    def test_deleted_board_list_cannot_be_restored_when_workspace_membership_is_suspended(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.board_list.soft_delete()
+
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=self.owner,
+        ).update(status=WorkspaceMembershipStatus.SUSPENDED)
+
+        response = self.client.post(self.restore_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+
+    def test_deleted_board_list_cannot_be_restored_when_organization_membership_is_suspended(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.board_list.soft_delete()
+
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.owner,
+        ).update(status=OrganizationMembershipStatus.SUSPENDED)
+
+        response = self.client.post(self.restore_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+
+    def test_restore_preserves_archived_status(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.board_list.is_archived = True
+        self.board_list.save(
+            update_fields=["is_archived", "updated_at"]
+        )
+        self.board_list.soft_delete()
+
+        response = self.client.post(self.restore_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertTrue(response.data["is_archived"])
+
+
+    def test_restore_preserves_original_position(self):
+        self.client.force_authenticate(user=self.owner)
+
+        original_position = self.board_list.position
+        self.board_list.soft_delete()
+
+        response = self.client.post(self.restore_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertEqual(
+            response.data["position"],
+            original_position,
+        )
+
+
+    def test_restore_invalidates_cached_collection(self):
+        cache.clear()
+        self.client.force_authenticate(user=self.owner)
+
+        self.board_list.soft_delete()
+
+        get_response = self.client.get(self.url)
+
+        self.assertEqual(
+            get_response.status_code,
+            status.HTTP_200_OK,
+        )
+
+        old_cache_key = build_board_list_cache_key(
+            board_id=self.board.pk,
+            user_id=self.owner.pk,
+            organization_id=self.organization.pk,
+            workspace_id=self.workspace.pk,
+        )
+
+        self.assertIsNotNone(cache.get(old_cache_key))
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(self.restore_url)
 
         self.assertEqual(
             response.status_code,

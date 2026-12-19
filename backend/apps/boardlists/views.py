@@ -33,6 +33,7 @@ from .services import (
     delete_board_list,
     archive_board_list,
     unarchive_board_list,
+    restore_board_list,
 )
 
 
@@ -225,6 +226,7 @@ class BoardListDetailView(APIView):
 
         return Response(status=status.HTTP_204_NO_CONTENT)
 
+
 class BoardListReorderView(APIView):
     authentication_classes = [CookieJWTAuthentication]
     permission_classes = [IsAuthenticated]
@@ -326,7 +328,6 @@ class BoardListArchiveView(APIView):
         )
 
 
-
 class BoardListUnarchiveView(APIView):
     authentication_classes = [CookieJWTAuthentication]
     permission_classes = [IsAuthenticated]
@@ -359,3 +360,45 @@ class BoardListUnarchiveView(APIView):
 
         serializer = BoardListReadSerializer(board_list)
         return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+class BoardListRestoreView(APIView):
+    authentication_classes = [CookieJWTAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        operation_id="board_list_restore",
+        summary="Restore a deleted board list",
+        description=(
+            "Restore a soft-deleted board list. Only active Workspace "
+            "OWNER or ADMIN members with active parent Organization "
+            "membership can perform this action."
+        ),
+        responses={
+            200: BoardListReadSerializer,
+            400: OpenApiResponse(
+                description="Validation or access error"
+            ),
+            401: OpenApiResponse(
+                description="Authentication required"
+            ),
+        },
+    )
+    def post(self, request, board_list_id):
+        try:
+            board_list = restore_board_list(
+                board_list=BoardList(pk=board_list_id),
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
+            if hasattr(exc, "message_dict"):
+                raise ValidationError(exc.message_dict) from exc
+                        
+            raise ValidationError(exc.messages) from exc
+
+        serializer = BoardListReadSerializer(board_list)
+
+        return Response(
+            serializer.data,
+            status=status.HTTP_200_OK,
+        )

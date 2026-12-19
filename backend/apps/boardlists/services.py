@@ -630,9 +630,28 @@ def restore_board_list(*, board_list, actor):
         )
 
     board_list.deleted_at = None
-    board_list.save(
-        update_fields=["deleted_at", "updated_at"]
-    )
+
+    try:
+        with transaction.atomic():
+            board_list.save(
+                update_fields=["deleted_at", "updated_at"]
+            )
+    except IntegrityError as exc:
+        cause = exc.__cause__
+
+        if (
+            getattr(
+                getattr(cause, "diag", None),
+                "constraint_name",
+                None,
+            )
+            == "uq_boardlist_board_name_ci"
+        ):
+            raise ValidationError({
+                "name": "A board list with this name already exists."
+            }) from exc
+
+        raise
 
     invalidate_board_list_collection(board_id=board.pk)
 
