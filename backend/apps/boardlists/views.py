@@ -32,6 +32,7 @@ from .services import (
     reorder_board_lists,
     delete_board_list,
     archive_board_list,
+    unarchive_board_list,
 )
 
 
@@ -323,3 +324,38 @@ class BoardListArchiveView(APIView):
             serializer.data,
             status=status.HTTP_200_OK,
         )
+
+
+
+class BoardListUnarchiveView(APIView):
+    authentication_classes = [CookieJWTAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        operation_id="board_list_unarchive",
+        summary="Unarchive a board list",
+        description=(
+            "Unarchive a board list. Only active Workspace OWNER "
+            "or ADMIN members with active parent Organization "
+            "membership can perform this action."
+        ),
+        responses={
+            200: BoardListReadSerializer,
+            400: OpenApiResponse(description="Validation or access error"),
+            401: OpenApiResponse(description="Authentication required"),
+        },
+    )
+    def post(self, request, board_list_id):
+        try:
+            board_list = unarchive_board_list(
+                board_list=BoardList(pk=board_list_id),
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
+            if hasattr(exc, "message_dict"):
+                raise ValidationError(exc.message_dict) from exc
+            
+            raise ValidationError(exc.messages) from exc
+
+        serializer = BoardListReadSerializer(board_list)
+        return Response(serializer.data, status=status.HTTP_200_OK)

@@ -75,6 +75,9 @@ class BoardListListViewTests(APITestCase):
         self.archive_url = (
             f"/api/boardlists/{self.board_list.pk}/archive/"
         )
+        self.unarchive_url = (
+            f"/api/boardlists/{self.board_list.pk}/unarchive/"
+        )
 
         self.client.force_authenticate(user=self.member)
 
@@ -1508,6 +1511,245 @@ class BoardListListViewTests(APITestCase):
         self.assertEqual(
             response.status_code,
             status.HTTP_200_OK,
+        )
+
+        new_cache_key = build_board_list_cache_key(
+            board_id=self.board.pk,
+            user_id=self.owner.pk,
+            organization_id=self.organization.pk,
+            workspace_id=self.workspace.pk,
+        )
+
+        self.assertNotEqual(old_cache_key, new_cache_key)
+        self.assertIsNone(cache.get(new_cache_key))
+
+    # ------------------------------------------------------------------
+    # UNARCHIVE tests
+    # ------------------------------------------------------------------
+
+    def test_owner_can_unarchive_board_list(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.board_list.is_archived = True
+        self.board_list.save(
+            update_fields=["is_archived", "updated_at"]
+        )
+
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertFalse(response.data["is_archived"])
+
+        self.board_list.refresh_from_db()
+        self.assertFalse(self.board_list.is_archived)
+
+    def test_admin_can_unarchive_board_list(self):
+        self.board_list.is_archived = True
+        self.board_list.save(
+            update_fields=["is_archived", "updated_at"]
+        )
+
+        admin = User.objects.create_user(
+            email="admin-unarchive@example.com",
+            password="TestPassword123!",
+        )
+
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=admin,
+            role=OrganizationRole.MEMBER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        WorkspaceMembership.objects.create(
+            workspace=self.workspace,
+            user=admin,
+            role=WorkspaceRole.ADMIN,
+            status=WorkspaceMembershipStatus.ACTIVE,
+        )
+
+        self.client.force_authenticate(user=admin)
+
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertFalse(response.data["is_archived"])
+
+    def test_member_cannot_unarchive_board_list(self):
+        self.board_list.is_archived = True
+        self.board_list.save(
+            update_fields=["is_archived", "updated_at"]
+        )
+
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_unauthenticated_user_cannot_unarchive_board_list(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    def test_not_archived_board_list_cannot_be_unarchived(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_board_list_cannot_be_unarchived(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.board_list.is_archived = True
+        self.board_list.save(
+            update_fields=["is_archived", "updated_at"]
+        )
+        self.board_list.soft_delete()
+
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_archived_board_cannot_unarchive_board_list(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.board_list.is_archived = True
+        self.board_list.save(
+            update_fields=["is_archived", "updated_at"]
+        )
+
+        self.board.is_archived = True
+        self.board.save(update_fields=["is_archived"])
+
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_workspace_member_cannot_unarchive_board_list(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.board_list.is_archived = True
+        self.board_list.save(
+            update_fields=["is_archived", "updated_at"]
+        )
+
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=self.owner,
+        ).update(status=WorkspaceMembershipStatus.SUSPENDED)
+
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_organization_member_cannot_unarchive_board_list(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.board_list.is_archived = True
+        self.board_list.save(
+            update_fields=["is_archived", "updated_at"]
+        )
+
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.owner,
+        ).update(status=OrganizationMembershipStatus.SUSPENDED)
+
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_unarchive_does_not_require_three_non_archived_lists(self):
+        self.client.force_authenticate(user=self.owner)
+
+        board_lists = list(
+            self.board.lists.order_by("position")
+        )
+
+        for board_list in board_lists:
+            board_list.is_archived = True
+            board_list.save(
+                update_fields=["is_archived", "updated_at"]
+            )
+
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertFalse(response.data["is_archived"])
+
+        self.assertEqual(
+            self.board.lists.filter(is_archived=False).count(),
+            1,
+        )
+
+    def test_unarchive_board_list_invalidates_cached_collection(self):
+        cache.clear()
+        self.client.force_authenticate(user=self.owner)
+
+        self.board_list.is_archived = True
+        self.board_list.save(
+            update_fields=["is_archived", "updated_at"]
+        )
+
+        # Populate cache.
+        get_response = self.client.get(self.url)
+
+        self.assertEqual(
+            get_response.status_code,
+            status.HTTP_200_OK,
+        )
+
+        old_cache_key = build_board_list_cache_key(
+            board_id=self.board.pk,
+            user_id=self.owner.pk,
+            organization_id=self.organization.pk,
+            workspace_id=self.workspace.pk,
+        )
+
+        self.assertIsNotNone(cache.get(old_cache_key))
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
         )
 
         new_cache_key = build_board_list_cache_key(
