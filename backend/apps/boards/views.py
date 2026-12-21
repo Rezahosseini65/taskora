@@ -22,7 +22,9 @@ from .services import (
     get_workspace_for_board_read,
     update_board,
     archive_board,
-    unarchive_board
+    unarchive_board,
+    delete_board,
+    restore_board,
 )
 
 
@@ -180,6 +182,33 @@ class BoardDetailView(APIView):
             status=status.HTTP_200_OK,
         )
 
+    @extend_schema(
+        tags=["Boards"],
+        summary="Delete a board",
+        description=(
+            "Soft-delete a board. Only workspace owners and admins "
+            "can delete boards."
+        ),
+        responses={
+            200: BoardReadSerializer,
+            400: OpenApiResponse(description="Invalid board state or insufficient permissions."),
+            401: OpenApiResponse(description="Authentication credentials were not provided."),
+        },
+    )
+    def delete(self, request, board_id):
+        try:
+            board = delete_board(
+                board=Board(pk=board_id),
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        return Response(
+            BoardReadSerializer(board).data,
+            status=status.HTTP_200_OK,
+        )
+
 
 class BoardArchiveView(APIView):
     authentication_classes = [CookieJWTAuthentication]
@@ -215,6 +244,42 @@ class BoardUnarchiveView(APIView):
     def post(self, request, board_id):
         try:
             board = unarchive_board(
+                board=Board(pk=board_id),
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        return Response(
+            BoardReadSerializer(board).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class BoardRestoreView(APIView):
+    authentication_classes = [CookieJWTAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        tags=["Boards"],
+        summary="Restore a deleted board",
+        description=(
+            "Restore a soft-deleted board. Only workspace owners "
+            "and admins can restore boards."
+        ),
+        responses={
+            200: BoardReadSerializer,
+            400: OpenApiResponse(
+                description="Invalid board state or insufficient permissions."
+            ),
+            401: OpenApiResponse(
+                description="Authentication credentials were not provided."
+            ),
+        },
+    )
+    def post(self, request, board_id):
+        try:
+            board = restore_board(
                 board=Board(pk=board_id),
                 actor=request.user,
             )

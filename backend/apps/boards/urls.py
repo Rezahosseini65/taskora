@@ -5,6 +5,7 @@ from .views import (
     BoardDetailView,
     BoardArchiveView,
     BoardUnarchiveView,
+    BoardRestoreView,
 )
 
 app_name = "boards"
@@ -29,5 +30,10 @@ urlpatterns = [
         "<uuid:board_id>/unarchive/",
         BoardUnarchiveView.as_view(),
         name="board-unarchive",
+    ),
+    path(
+        "<uuid:board_id>/restore/",
+        BoardRestoreView.as_view(),
+        name="board-restore",
     ),
 ]

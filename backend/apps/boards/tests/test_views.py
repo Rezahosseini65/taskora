@@ -1175,6 +1175,212 @@ class BoardDetailViewTests(APITestCase):
             status.HTTP_400_BAD_REQUEST,
         )
 
+    # ------------------------------------------------------------------
+    # DELETE permission tests
+    # ------------------------------------------------------------------
+
+    def test_owner_can_delete_board(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+
+        self.board.refresh_from_db()
+        self.assertIsNotNone(self.board.deleted_at)
+
+    def test_workspace_admin_can_delete_board(self):
+        admin = User.objects.create_user(
+            email="board-detail-delete-admin@example.com",
+            password="TestPassword123!",
+        )
+
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=admin,
+            role=OrganizationRole.MEMBER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        WorkspaceMembership.objects.create(
+            workspace=self.workspace,
+            user=admin,
+            role=WorkspaceRole.ADMIN,
+            status=WorkspaceMembershipStatus.ACTIVE,
+        )
+
+        self.client.force_authenticate(user=admin)
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+
+        self.board.refresh_from_db()
+        self.assertIsNotNone(self.board.deleted_at)
+
+    def test_member_cannot_delete_board(self):
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_unauthenticated_user_cannot_delete_board(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    def test_organization_admin_without_workspace_admin_role_cannot_delete_board(self):
+        admin = User.objects.create_user(
+            email="board-detail-delete-org-admin@example.com",
+            password="TestPassword123!",
+        )
+
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=admin,
+            role=OrganizationRole.ADMIN,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        WorkspaceMembership.objects.create(
+            workspace=self.workspace,
+            user=admin,
+            role=WorkspaceRole.MEMBER,
+            status=WorkspaceMembershipStatus.ACTIVE,
+        )
+
+        self.client.force_authenticate(user=admin)
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    # ------------------------------------------------------------------
+    # DELETE state and parent access tests
+    # ------------------------------------------------------------------
+
+    def test_already_deleted_board_cannot_be_deleted_again(self):
+        self.board.soft_delete()
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_nonexistent_board_cannot_be_deleted(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.delete(
+            "/api/boards/"
+            "00000000-0000-0000-0000-000000000000/"
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_workspace_prevents_board_deletion(self):
+        self.client.force_authenticate(user=self.owner)
+        self.workspace.soft_delete()
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_organization_prevents_board_deletion(self):
+        self.client.force_authenticate(user=self.owner)
+        self.organization.soft_delete()
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_workspace_member_cannot_delete_board(self):
+        self.client.force_authenticate(user=self.owner)
+
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=self.owner,
+        ).update(
+            status=WorkspaceMembershipStatus.SUSPENDED,
+        )
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_organization_member_cannot_delete_board(self):
+        self.client.force_authenticate(user=self.owner)
+
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.owner,
+        ).update(
+            status=OrganizationMembershipStatus.SUSPENDED,
+        )
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    # ------------------------------------------------------------------
+    # DELETE behavior tests
+    # ------------------------------------------------------------------
+
+    def test_deleted_board_is_excluded_from_active_queryset(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+        )
+
+        self.assertFalse(
+            Board.objects.filter(pk=self.board.pk).exists()
+        )
+
+        self.assertTrue(
+            Board.all_objects.filter(
+                pk=self.board.pk,
+                deleted_at__isnull=False,
+            ).exists()
+        )
+
 
 class BoardArchiveUnarchiveViewTests(APITestCase):
 
@@ -1544,4 +1750,270 @@ class BoardArchiveUnarchiveViewTests(APITestCase):
         self.assertEqual(
             response.status_code,
             status.HTTP_400_BAD_REQUEST,
+        )
+
+
+class BoardRestoreViewTests(APITestCase):
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = User.objects.create_user(
+            email="board-restore-owner@example.com",
+            password="TestPassword123!",
+        )
+
+        cls.member = User.objects.create_user(
+            email="board-restore-member@example.com",
+            password="TestPassword123!",
+        )
+
+        cls.admin = User.objects.create_user(
+            email="board-restore-admin@example.com",
+            password="TestPassword123!",
+        )
+
+        cls.organization = create_organization(
+            name="Board Restore Organization",
+            created_by=cls.owner,
+            membership_policy=MembershipPolicy.PUBLIC,
+        )
+
+        cls.workspace = create_workspace(
+            organization=cls.organization,
+            name="Board Restore Workspace",
+            created_by=cls.owner,
+            membership_policy=MembershipPolicy.PUBLIC,
+        )
+
+        join_organization(
+            organization=cls.organization,
+            user=cls.member,
+        )
+
+        join_workspace(
+            workspace=cls.workspace,
+            user=cls.member,
+        )
+
+        OrganizationMembership.objects.create(
+            organization=cls.organization,
+            user=cls.admin,
+            role=OrganizationRole.MEMBER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        WorkspaceMembership.objects.create(
+            workspace=cls.workspace,
+            user=cls.admin,
+            role=WorkspaceRole.ADMIN,
+            status=WorkspaceMembershipStatus.ACTIVE,
+        )
+
+    def setUp(self):
+        self.board = create_board(
+            workspace=self.workspace,
+            name=f"Board {self._testMethodName}",
+            created_by=self.owner,
+        )
+        self.board.soft_delete()
+
+        self.url = f"/api/boards/{self.board.pk}/restore/"
+        self.client.force_authenticate(user=self.owner)
+
+    # ------------------------------------------------------------------
+    # Permission tests
+    # ------------------------------------------------------------------
+
+    def test_owner_can_restore_board(self):
+        response = self.client.post(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+
+        self.board.refresh_from_db()
+        self.assertIsNone(self.board.deleted_at)
+        self.assertEqual(response.data["id"], str(self.board.pk))
+
+    def test_workspace_admin_can_restore_board(self):
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.post(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+
+        self.board.refresh_from_db()
+        self.assertIsNone(self.board.deleted_at)
+
+    def test_member_cannot_restore_board(self):
+        self.client.force_authenticate(user=self.member)
+
+        response = self.client.post(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.board.refresh_from_db()
+        self.assertIsNotNone(self.board.deleted_at)
+
+    def test_unauthenticated_user_cannot_restore_board(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.client.post(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    def test_organization_admin_without_workspace_admin_role_cannot_restore_board(self):
+        organization_admin = User.objects.create_user(
+            email="board-restore-org-admin@example.com",
+            password="TestPassword123!",
+        )
+
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=organization_admin,
+            role=OrganizationRole.ADMIN,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        WorkspaceMembership.objects.create(
+            workspace=self.workspace,
+            user=organization_admin,
+            role=WorkspaceRole.MEMBER,
+            status=WorkspaceMembershipStatus.ACTIVE,
+        )
+
+        self.client.force_authenticate(user=organization_admin)
+
+        response = self.client.post(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    # ------------------------------------------------------------------
+    # State and existence tests
+    # ------------------------------------------------------------------
+
+    def test_active_board_cannot_be_restored(self):
+        self.board.restore()
+
+        response = self.client.post(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_nonexistent_board_cannot_be_restored(self):
+        response = self.client.post(
+            "/api/boards/"
+            "00000000-0000-0000-0000-000000000000/restore/"
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    # ------------------------------------------------------------------
+    # Parent access tests
+    # ------------------------------------------------------------------
+
+    def test_deleted_workspace_prevents_board_restoration(self):
+        self.workspace.soft_delete()
+
+        response = self.client.post(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.board.refresh_from_db()
+        self.assertIsNotNone(self.board.deleted_at)
+
+    def test_deleted_organization_prevents_board_restoration(self):
+        self.organization.soft_delete()
+
+        response = self.client.post(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.board.refresh_from_db()
+        self.assertIsNotNone(self.board.deleted_at)
+
+    def test_suspended_workspace_member_cannot_restore_board(self):
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=self.owner,
+        ).update(
+            status=WorkspaceMembershipStatus.SUSPENDED,
+        )
+
+        response = self.client.post(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.board.refresh_from_db()
+        self.assertIsNotNone(self.board.deleted_at)
+
+    def test_suspended_organization_member_cannot_restore_board(self):
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.owner,
+        ).update(
+            status=OrganizationMembershipStatus.SUSPENDED,
+        )
+
+        response = self.client.post(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.board.refresh_from_db()
+        self.assertIsNotNone(self.board.deleted_at)
+
+    # ------------------------------------------------------------------
+    # Restore behavior tests
+    # ------------------------------------------------------------------
+
+    def test_restored_board_is_available_in_active_queryset(self):
+        response = self.client.post(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+
+        self.assertTrue(
+            Board.objects.filter(pk=self.board.pk).exists()
+        )
+
+        self.assertFalse(
+            Board.all_objects.filter(
+                pk=self.board.pk,
+                deleted_at__isnull=False,
+            ).exists()
         )
