@@ -12,7 +12,7 @@ from apps.workspaces.models import (
     WorkspaceMembership,
     WorkspaceRole,
 )
-
+from .cache import invalidate_board_collection
 from .models import Board
 
 
@@ -188,6 +188,10 @@ def create_board(
         ]
     )
 
+    invalidate_board_collection(
+        workspace_id=workspace.pk,
+    )
+
     return board
 
 
@@ -227,6 +231,10 @@ def update_board(
 
     board.save()
 
+    invalidate_board_collection(
+        workspace_id=workspace.pk,
+    )
+
     return board
 
 
@@ -244,6 +252,10 @@ def archive_board(*, board, actor):
 
     board.is_archived = True
     board.save(update_fields=["is_archived", "updated_at"])
+
+    invalidate_board_collection(
+        workspace_id=workspace.pk,
+    )
 
     return board
 
@@ -263,6 +275,10 @@ def unarchive_board(*, board, actor):
     board.is_archived = False
     board.save(update_fields=["is_archived", "updated_at"])
 
+    invalidate_board_collection(
+        workspace_id=workspace.pk,
+    )
+
     return board
 
 
@@ -280,6 +296,10 @@ def delete_board(*, board, actor):
 
     board.soft_delete()
 
+    invalidate_board_collection(
+        workspace_id=workspace.pk,
+    )
+
     return board
 
 
@@ -296,5 +316,9 @@ def restore_board(*, board, actor):
     )
 
     board.restore()
+
+    invalidate_board_collection(
+        workspace_id=workspace.pk,
+    )
 
     return board

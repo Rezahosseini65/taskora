@@ -24,7 +24,13 @@ from apps.workspaces.models import (
     WorkspaceRole,
 )
 from apps.workspaces.services import create_workspace
+from django.core.cache import cache
 
+from apps.boards.cache import (
+    build_board_list_cache_key,
+    get_cached_boards,
+    cache_boards,
+)
 
 class BoardServiceTestCase(TestCase):
     @classmethod
@@ -800,3 +806,116 @@ class BoardAccessControlTests(BoardServiceTestCase):
             archived_board=self.archived_board,
             deleted_board=self.deleted_board,
         )
+
+
+# ---------------------------------------------------------------------
+# Cache invalidation
+# ---------------------------------------------------------------------
+
+class BoardServiceCacheInvalidationTests(BoardServiceTestCase):
+
+    def setUp(self):
+        cache.clear()
+
+    def tearDown(self):
+        cache.clear()
+
+    def _build_cache_key(self):
+        return build_board_list_cache_key(
+            workspace_id=self.workspace.pk,
+            organization_id=self.organization.pk,
+            user_id=self.owner.pk,
+        )
+
+    def _prime_cache(self):
+        old_key = self._build_cache_key()
+        data = [{"id": "cached-board", "name": "Cached Board"}]
+
+        cache_boards(key=old_key, data=data)
+
+        self.assertEqual(
+            get_cached_boards(key=old_key),
+            data,
+        )
+
+        return old_key
+
+    def _assert_cache_invalidated(self, old_key):
+        new_key = self._build_cache_key()
+
+        self.assertNotEqual(old_key, new_key)
+        self.assertIsNone(get_cached_boards(key=new_key))
+
+    def test_create_board_invalidates_workspace_cache(self):
+        old_key = self._prime_cache()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            self.create_board("New Board")
+
+        self._assert_cache_invalidated(old_key)
+
+    def test_update_board_invalidates_workspace_cache(self):
+        board = self.create_board()
+        old_key = self._prime_cache()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            update_board(
+                board=board,
+                actor=self.owner,
+                name="Updated Board",
+            )
+
+        self._assert_cache_invalidated(old_key)
+
+    def test_archive_board_invalidates_workspace_cache(self):
+        board = self.create_board()
+        old_key = self._prime_cache()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            archive_board(
+                board=board,
+                actor=self.owner,
+            )
+
+        self._assert_cache_invalidated(old_key)
+
+    def test_unarchive_board_invalidates_workspace_cache(self):
+        board = self.create_board()
+        board.is_archived = True
+        board.save(update_fields=["is_archived", "updated_at"])
+
+        old_key = self._prime_cache()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            unarchive_board(
+                board=board,
+                actor=self.owner,
+            )
+
+        self._assert_cache_invalidated(old_key)
+
+    def test_delete_board_invalidates_workspace_cache(self):
+        board = self.create_board()
+        old_key = self._prime_cache()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            delete_board(
+                board=board,
+                actor=self.owner,
+            )
+
+        self._assert_cache_invalidated(old_key)
+
+    def test_restore_board_invalidates_workspace_cache(self):
+        board = self.create_board()
+        board.soft_delete()
+
+        old_key = self._prime_cache()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            restore_board(
+                board=board,
+                actor=self.owner,
+            )
+
+        self._assert_cache_invalidated(old_key)

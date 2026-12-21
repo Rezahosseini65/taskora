@@ -10,6 +10,12 @@ from drf_spectacular.utils import OpenApiResponse, extend_schema
 
 from apps.workspaces.models import Workspace
 from common.authentication.jwt import CookieJWTAuthentication
+
+from .cache import (
+    build_board_list_cache_key,
+    get_cached_boards,
+    cache_boards,
+)
 from .models import Board
 from .serializers import (
     BoardReadSerializer,
@@ -54,19 +60,38 @@ class BoardListCreateView(APIView):
         except DjangoValidationError as exc:
             raise ValidationError(exc.messages) from exc
 
+        cache_key = build_board_list_cache_key(
+            workspace_id=workspace.pk,
+            organization_id=workspace.organization_id,
+            user_id=request.user.pk,
+        )
+
+        cached_data = get_cached_boards(key=cache_key)
+
+        if cached_data is not None:
+            return Response(
+                cached_data,
+                status=status.HTTP_200_OK,
+            )
+
         boards = (
             Board.objects
             .filter(workspace_id=workspace.pk)
             .order_by("created_at")
         )
 
-        serializer = BoardReadSerializer(
+        data = BoardReadSerializer(
             boards,
             many=True,
+        ).data
+
+        cache_boards(
+            key=cache_key,
+            data=data,
         )
 
         return Response(
-            serializer.data,
+            data,
             status=status.HTTP_200_OK,
         )
 
@@ -127,7 +152,9 @@ class BoardDetailView(APIView):
         ),
         responses={
             200: BoardReadSerializer,
-            400: OpenApiResponse(description="Invalid board or insufficient permissions."),
+            400: OpenApiResponse(
+                description="Invalid board or insufficient permissions."
+            ),
             401: OpenApiResponse(description="Authentication required."),
         },
         tags=["Boards"],
@@ -156,7 +183,9 @@ class BoardDetailView(APIView):
         request=BoardUpdateSerializer,
         responses={
             200: BoardReadSerializer,
-            400: OpenApiResponse(description="Invalid data or insufficient permissions."),
+            400: OpenApiResponse(
+                description="Invalid data or insufficient permissions."
+            ),
             401: OpenApiResponse(description="Authentication required."),
         },
         tags=["Boards"],
@@ -191,8 +220,12 @@ class BoardDetailView(APIView):
         ),
         responses={
             200: BoardReadSerializer,
-            400: OpenApiResponse(description="Invalid board state or insufficient permissions."),
-            401: OpenApiResponse(description="Authentication credentials were not provided."),
+            400: OpenApiResponse(
+                description="Invalid board state or insufficient permissions."
+            ),
+            401: OpenApiResponse(
+                description="Authentication credentials were not provided."
+            ),
         },
     )
     def delete(self, request, board_id):
@@ -217,6 +250,7 @@ class BoardArchiveView(APIView):
     @extend_schema(
         summary="Archive board",
         responses={200: BoardReadSerializer},
+        tags=["Boards"],
     )
     def post(self, request, board_id):
         try:
@@ -240,6 +274,7 @@ class BoardUnarchiveView(APIView):
     @extend_schema(
         summary="Unarchive board",
         responses={200: BoardReadSerializer},
+        tags=["Boards"],
     )
     def post(self, request, board_id):
         try:

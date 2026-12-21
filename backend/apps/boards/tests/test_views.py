@@ -1,3 +1,7 @@
+from django.core.cache import cache
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -57,6 +61,8 @@ class BoardListCreateViewTests(APITestCase):
         )
 
     def setUp(self):
+        cache.clear()
+
         self.board = create_board(
             workspace=self.workspace,
             name=f"Board {self._testMethodName}",
@@ -68,6 +74,9 @@ class BoardListCreateViewTests(APITestCase):
         )
 
         self.client.force_authenticate(user=self.member)
+
+    def tearDown(self):
+        cache.clear()
 
     # ------------------------------------------------------------------
     # GET tests
@@ -204,6 +213,90 @@ class BoardListCreateViewTests(APITestCase):
             response.status_code,
             status.HTTP_200_OK,
         )
+
+    def test_second_get_request_uses_cached_boards(self):
+        first_response = self.client.get(self.url)
+
+        self.assertEqual(first_response.status_code, status.HTTP_200_OK)
+
+        with CaptureQueriesContext(connection) as queries:
+            second_response = self.client.get(self.url)
+
+        self.assertEqual(
+            second_response.status_code,
+            status.HTTP_200_OK,
+        )
+        self.assertEqual(first_response.data, second_response.data)
+
+        board_queries = [
+            query["sql"]
+            for query in queries
+            if "boards_board" in query["sql"].lower()
+        ]
+
+        self.assertEqual(
+            board_queries,
+            [],
+            "Second GET request should use cached board data.",
+        )
+
+    def test_creating_board_invalidates_cached_board_list(self):
+        first_response = self.client.get(self.url)
+
+        self.assertEqual(first_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(first_response.data), 1)
+
+        self.client.force_authenticate(user=self.owner)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            create_response = self.client.post(
+                self.url,
+                {"name": "New Cached Board"},
+                format="json",
+            )
+
+        self.assertEqual(
+            create_response.status_code,
+            status.HTTP_201_CREATED,
+            create_response.data,
+        )
+
+        self.client.force_authenticate(user=self.member)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data), 2)
+
+        returned_ids = [item["id"] for item in response.data]
+
+        self.assertIn(create_response.data["id"], returned_ids)
+
+    def test_deleting_board_invalidates_cached_board_list(self):
+        first_response = self.client.get(self.url)
+
+        self.assertEqual(first_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(first_response.data), 1)
+
+        self.client.force_authenticate(user=self.owner)
+
+        delete_url = f"/api/boards/{self.board.pk}/"
+
+        with self.captureOnCommitCallbacks(execute=True):
+            delete_response = self.client.delete(delete_url)
+
+        self.assertEqual(
+            delete_response.status_code,
+            status.HTTP_200_OK,
+            delete_response.data,
+        )
+
+        self.client.force_authenticate(user=self.member)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data), 0)
 
     # ------------------------------------------------------------------
     # POST permission tests

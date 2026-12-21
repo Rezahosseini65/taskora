@@ -2,6 +2,7 @@ from time import perf_counter
 
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
+from django.core.cache import cache
 
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -94,6 +95,9 @@ class BoardListCreateViewPerformanceTests(APITestCase):
                 prefix="GET",
             )
 
+            # Ensure both measurements use a cold cache.
+            cache.clear()
+            
             _, queries, elapsed = self._measure_request(
                 method="GET",
                 url=url,
