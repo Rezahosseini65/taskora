@@ -582,3 +582,595 @@ class BoardListCreateViewTests(APITestCase):
             response.status_code,
             status.HTTP_400_BAD_REQUEST,
         )
+
+
+class BoardDetailViewTests(APITestCase):
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = User.objects.create_user(
+            email="board-detail-owner@example.com",
+            password="TestPassword123!",
+        )
+
+        cls.member = User.objects.create_user(
+            email="board-detail-member@example.com",
+            password="TestPassword123!",
+        )
+
+        cls.organization = create_organization(
+            name="Board Detail Organization",
+            created_by=cls.owner,
+            membership_policy=MembershipPolicy.PUBLIC,
+        )
+
+        cls.workspace = create_workspace(
+            organization=cls.organization,
+            name="Board Detail Workspace",
+            created_by=cls.owner,
+            membership_policy=MembershipPolicy.PUBLIC,
+        )
+
+        join_organization(
+            organization=cls.organization,
+            user=cls.member,
+        )
+
+        join_workspace(
+            workspace=cls.workspace,
+            user=cls.member,
+        )
+
+    def setUp(self):
+        self.board = create_board(
+            workspace=self.workspace,
+            name=f"Board {self._testMethodName}",
+            created_by=self.owner,
+        )
+
+        self.url = f"/api/boards/{self.board.pk}/"
+
+        self.client.force_authenticate(user=self.member)
+
+    # ------------------------------------------------------------------
+    # GET tests
+    # ------------------------------------------------------------------
+
+    def test_active_member_can_retrieve_board(self):
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertEqual(
+            response.data["id"],
+            str(self.board.pk),
+        )
+        self.assertEqual(
+            response.data["name"],
+            self.board.name,
+        )
+
+    def test_unauthenticated_user_cannot_retrieve_board(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    def test_inactive_workspace_member_cannot_retrieve_board(self):
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=self.member,
+        ).update(
+            status=WorkspaceMembershipStatus.SUSPENDED,
+        )
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_inactive_organization_member_cannot_retrieve_board(self):
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.member,
+        ).update(
+            status=OrganizationMembershipStatus.SUSPENDED,
+        )
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_nonexistent_board_returns_bad_request(self):
+        response = self.client.get(
+            "/api/boards/"
+            "00000000-0000-0000-0000-000000000000/"
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_board_returns_bad_request(self):
+        self.board.soft_delete()
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_workspace_prevents_board_retrieval(self):
+        self.workspace.soft_delete()
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_organization_prevents_board_retrieval(self):
+        self.organization.soft_delete()
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_archived_board_can_be_retrieved(self):
+        self.board.is_archived = True
+        self.board.save(update_fields=["is_archived"])
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertTrue(response.data["is_archived"])
+
+    # ------------------------------------------------------------------
+    # PATCH permission tests
+    # ------------------------------------------------------------------
+
+    def test_owner_can_update_board(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.url,
+            {"name": "Updated Board"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertEqual(
+            response.data["name"],
+            "Updated Board",
+        )
+
+        self.board.refresh_from_db()
+        self.assertEqual(self.board.name, "Updated Board")
+
+    def test_workspace_admin_can_update_board(self):
+        admin = User.objects.create_user(
+            email="board-detail-admin@example.com",
+            password="TestPassword123!",
+        )
+
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=admin,
+            role=OrganizationRole.MEMBER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        WorkspaceMembership.objects.create(
+            workspace=self.workspace,
+            user=admin,
+            role=WorkspaceRole.ADMIN,
+            status=WorkspaceMembershipStatus.ACTIVE,
+        )
+
+        self.client.force_authenticate(user=admin)
+
+        response = self.client.patch(
+            self.url,
+            {"description": "Updated by workspace admin"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertEqual(
+            response.data["description"],
+            "Updated by workspace admin",
+        )
+
+    def test_member_cannot_update_board(self):
+        response = self.client.patch(
+            self.url,
+            {"name": "Member Updated Board"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_unauthenticated_user_cannot_update_board(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.client.patch(
+            self.url,
+            {"name": "Unauthenticated Update"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    def test_organization_admin_without_workspace_admin_role_cannot_update_board(self):
+        admin = User.objects.create_user(
+            email="board-detail-org-admin@example.com",
+            password="TestPassword123!",
+        )
+
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=admin,
+            role=OrganizationRole.ADMIN,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        WorkspaceMembership.objects.create(
+            workspace=self.workspace,
+            user=admin,
+            role=WorkspaceRole.MEMBER,
+            status=WorkspaceMembershipStatus.ACTIVE,
+        )
+
+        self.client.force_authenticate(user=admin)
+
+        response = self.client.patch(
+            self.url,
+            {"name": "Organization Admin Update"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    # ------------------------------------------------------------------
+    # PATCH validation tests
+    # ------------------------------------------------------------------
+
+    def test_empty_update_data_is_rejected(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.url,
+            {},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_empty_name_is_rejected(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.url,
+            {"name": "   "},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertIn("name", response.data)
+
+    def test_name_longer_than_max_length_is_rejected(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.url,
+            {"name": "A" * 161},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertIn("name", response.data)
+
+    def test_invalid_slug_is_rejected(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.url,
+            {"slug": "invalid slug"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertIn("slug", response.data)
+
+    # ------------------------------------------------------------------
+    # PATCH update behavior tests
+    # ------------------------------------------------------------------
+
+    def test_board_name_can_be_updated(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.url,
+            {"name": "New Board Name"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertEqual(response.data["name"], "New Board Name")
+
+    def test_board_slug_can_be_updated(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.url,
+            {"slug": "new-board-slug"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertEqual(response.data["slug"], "new-board-slug")
+
+    def test_board_description_can_be_cleared(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.board.description = "Original description"
+        self.board.save(update_fields=["description"])
+
+        response = self.client.patch(
+            self.url,
+            {"description": ""},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertEqual(response.data["description"], "")
+
+    def test_board_settings_can_be_updated(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.url,
+            {"settings": {"color": "red"}},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertEqual(
+            response.data["settings"],
+            {"color": "red"},
+        )
+
+    def test_partial_update_preserves_unspecified_fields(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.board.description = "Original description"
+        self.board.settings = {"color": "blue"}
+        self.board.save(update_fields=["description", "settings"])
+
+        response = self.client.patch(
+            self.url,
+            {"name": "Updated Board"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertEqual(response.data["name"], "Updated Board")
+        self.assertEqual(
+            response.data["description"],
+            "Original description",
+        )
+        self.assertEqual(
+            response.data["settings"],
+            {"color": "blue"},
+        )
+
+    def test_multiple_fields_can_be_updated(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.url,
+            {
+                "name": "Updated Board",
+                "slug": "updated-board",
+                "description": "Updated description",
+                "settings": {"color": "green"},
+            },
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertEqual(response.data["name"], "Updated Board")
+        self.assertEqual(response.data["slug"], "updated-board")
+        self.assertEqual(
+            response.data["description"],
+            "Updated description",
+        )
+        self.assertEqual(
+            response.data["settings"],
+            {"color": "green"},
+        )
+
+    # ------------------------------------------------------------------
+    # PATCH parent and board state tests
+    # ------------------------------------------------------------------
+
+    def test_nonexistent_board_cannot_be_updated(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            "/api/boards/"
+            "00000000-0000-0000-0000-000000000000/",
+            {"name": "Updated Board"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_board_cannot_be_updated(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.board.soft_delete()
+
+        response = self.client.patch(
+            self.url,
+            {"name": "Updated Board"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_archived_board_cannot_be_updated(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.board.is_archived = True
+        self.board.save(update_fields=["is_archived"])
+
+        response = self.client.patch(
+            self.url,
+            {"name": "Updated Board"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_workspace_prevents_board_update(self):
+        self.client.force_authenticate(user=self.owner)
+
+        self.workspace.soft_delete()
+
+        response = self.client.patch(
+            self.url,
+            {"name": "Updated Board"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_workspace_member_cannot_update_board(self):
+        self.client.force_authenticate(user=self.owner)
+
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=self.owner,
+        ).update(
+            status=WorkspaceMembershipStatus.SUSPENDED,
+        )
+
+        response = self.client.patch(
+            self.url,
+            {"name": "Updated Board"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_organization_member_cannot_update_board(self):
+        self.client.force_authenticate(user=self.owner)
+
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.owner,
+        ).update(
+            status=OrganizationMembershipStatus.SUSPENDED,
+        )
+
+        response = self.client.patch(
+            self.url,
+            {"name": "Updated Board"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )

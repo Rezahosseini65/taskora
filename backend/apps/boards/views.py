@@ -14,12 +14,14 @@ from .models import Board
 from .serializers import (
     BoardReadSerializer,
     BoardCreateSerializer,
+    BoardUpdateSerializer,
 )
 from .services import (
     create_board,
+    get_board_for_read,
     get_workspace_for_board_read,
+    update_board,
 )
-
 
 
 class BoardListCreateView(APIView):
@@ -106,4 +108,73 @@ class BoardListCreateView(APIView):
         return Response(
             BoardReadSerializer(board).data,
             status=status.HTTP_201_CREATED,
+        )
+
+
+
+class BoardDetailView(APIView):
+    authentication_classes = [CookieJWTAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        summary="Retrieve board details",
+        description=(
+            "Returns a board's details. "
+            "The actor must be an active organization and workspace member."
+        ),
+        responses={
+            200: BoardReadSerializer,
+            400: OpenApiResponse(description="Invalid board or insufficient permissions."),
+            401: OpenApiResponse(description="Authentication required."),
+        },
+        tags=["Boards"],
+    )
+    def get(self, request, board_id):
+        try:
+            board = get_board_for_read(
+                board_id=board_id,
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        return Response(
+            BoardReadSerializer(board).data,
+            status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        summary="Update board",
+        description=(
+            "Updates a board. "
+            "The actor must have OWNER or ADMIN workspace role. "
+            "Archived boards cannot be modified."
+        ),
+        request=BoardUpdateSerializer,
+        responses={
+            200: BoardReadSerializer,
+            400: OpenApiResponse(description="Invalid data or insufficient permissions."),
+            401: OpenApiResponse(description="Authentication required."),
+        },
+        tags=["Boards"],
+    )
+    def patch(self, request, board_id):
+        serializer = BoardUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            board = update_board(
+                board=Board(pk=board_id),
+                actor=request.user,
+                **serializer.validated_data,
+            )
+        except DjangoValidationError as exc:
+            if hasattr(exc, "message_dict"):
+                raise ValidationError(exc.message_dict) from exc
+
+            raise ValidationError(exc.messages) from exc
+
+        return Response(
+            BoardReadSerializer(board).data,
+            status=status.HTTP_200_OK,
         )

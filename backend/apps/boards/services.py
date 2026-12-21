@@ -123,6 +123,18 @@ def _get_board_for_delete_or_restore(board_id):
 
 
 @transaction.atomic
+def get_board_for_read(*, board_id, actor):
+    board, workspace = _get_active_board(board_id)
+
+    _get_board_membership(
+        workspace=workspace,
+        actor=actor,
+    )
+
+    return board
+
+
+@transaction.atomic
 def get_workspace_for_board_read(*, workspace_id, actor):
     workspace = _get_active_workspace(workspace_id)
 
