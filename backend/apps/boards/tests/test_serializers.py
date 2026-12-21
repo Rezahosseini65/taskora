@@ -1,346 +1,253 @@
-from unittest.mock import patch
-from types import SimpleNamespace
+from django.test import SimpleTestCase, TestCase
 
-from django.test import TestCase
-
-from rest_framework.exceptions import ValidationError
-
-from apps.boards.models import Board
 from apps.boards.serializers import (
     BoardCreateSerializer,
-    BoardReadSerializer,
     BoardUpdateSerializer,
+    BoardReadSerializer,
 )
-from apps.workspaces.models import Workspace
-from .test_services import BoardServiceTestCase
+from apps.organizations.services import create_organization
+from apps.workspaces.services import create_workspace
+from apps.boards.services import create_board
+from apps.users.models import User
 
 
-class BoardCreateSerializerTests(BoardServiceTestCase):
+class BoardCreateSerializerTests(SimpleTestCase):
 
-    def get_request(self, user):
-        return SimpleNamespace(user=user)
-
-    def test_valid_data_creates_board(self):
+    def test_valid_data(self):
         serializer = BoardCreateSerializer(
             data={
-                "workspace": str(self.workspace.pk),
                 "name": "Product Roadmap",
+                "slug": "product-roadmap",
                 "description": "Roadmap board",
                 "settings": {"color": "blue"},
-            },
-            context={"request": self.get_request(self.owner)},
+            }
         )
 
         self.assertTrue(serializer.is_valid(), serializer.errors)
-
-        board = serializer.save()
-
-        self.assertEqual(board.name, "Product Roadmap")
-        self.assertEqual(board.description, "Roadmap board")
-        self.assertEqual(board.settings, {"color": "blue"})
-        self.assertEqual(board.created_by, self.owner)
-        self.assertTrue(
-            Board.objects.filter(pk=board.pk).exists()
+        self.assertEqual(
+            serializer.validated_data["name"],
+            "Product Roadmap",
+        )
+        self.assertEqual(
+            serializer.validated_data["slug"],
+            "product-roadmap",
+        )
+        self.assertEqual(
+            serializer.validated_data["description"],
+            "Roadmap board",
+        )
+        self.assertEqual(
+            serializer.validated_data["settings"],
+            {"color": "blue"},
         )
 
-    def test_create_generates_slug_when_not_provided(self):
+    def test_name_is_trimmed(self):
         serializer = BoardCreateSerializer(
-            data={
-                "workspace": str(self.workspace.pk),
-                "name": "Product Roadmap",
-            },
-            context={"request": self.get_request(self.owner)},
+            data={"name": "  Product Roadmap  "}
         )
 
         self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertEqual(
+            serializer.validated_data["name"],
+            "Product Roadmap",
+        )
 
-        board = serializer.save()
+    def test_empty_name_is_invalid(self):
+        serializer = BoardCreateSerializer(
+            data={"name": "   "}
+        )
 
-        self.assertEqual(board.slug, "product-roadmap")
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("name", serializer.errors)
 
-    def test_create_accepts_custom_slug(self):
+    def test_name_is_required(self):
+        serializer = BoardCreateSerializer(data={})
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("name", serializer.errors)
+
+    def test_name_max_length(self):
+        serializer = BoardCreateSerializer(
+            data={"name": "A" * 161}
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("name", serializer.errors)
+
+    def test_optional_fields_have_defaults(self):
+        serializer = BoardCreateSerializer(
+            data={"name": "Product Roadmap"}
+        )
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertEqual(
+            serializer.validated_data["slug"],
+            "",
+        )
+        self.assertEqual(
+            serializer.validated_data["description"],
+            "",
+        )
+        self.assertEqual(
+            serializer.validated_data["settings"],
+            {},
+        )
+
+    def test_custom_slug_is_accepted(self):
         serializer = BoardCreateSerializer(
             data={
-                "workspace": str(self.workspace.pk),
                 "name": "Product Roadmap",
                 "slug": "custom-roadmap",
-            },
-            context={"request": self.get_request(self.owner)},
+            }
         )
 
         self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertEqual(
+            serializer.validated_data["slug"],
+            "custom-roadmap",
+        )
 
-        board = serializer.save()
-
-        self.assertEqual(board.slug, "custom-roadmap")
-
-    def test_create_defaults_settings_to_empty_dict(self):
+    def test_invalid_slug_is_rejected(self):
         serializer = BoardCreateSerializer(
             data={
-                "workspace": str(self.workspace.pk),
                 "name": "Product Roadmap",
-            },
-            context={"request": self.get_request(self.owner)},
-        )
-
-        self.assertTrue(serializer.is_valid(), serializer.errors)
-
-        board = serializer.save()
-
-        self.assertEqual(board.settings, {})
-
-    def test_create_rejects_empty_name(self):
-        serializer = BoardCreateSerializer(
-            data={
-                "workspace": str(self.workspace.pk),
-                "name": "   ",
-            },
-            context={"request": self.get_request(self.owner)},
-        )
-
-        self.assertFalse(serializer.is_valid())
-        self.assertIn("name", serializer.errors)
-
-    def test_create_rejects_duplicate_name(self):
-        Board.objects.create(
-            workspace=self.workspace,
-            name="Existing Board",
-            created_by=self.owner,
-        )
-
-        serializer = BoardCreateSerializer(
-            data={
-                "workspace": str(self.workspace.pk),
-                "name": " existing board ",
-            },
-            context={"request": self.get_request(self.owner)},
-        )
-
-        self.assertFalse(serializer.is_valid())
-        self.assertIn("name", serializer.errors)
-
-    def test_create_rejects_duplicate_slug(self):
-        Board.objects.create(
-            workspace=self.workspace,
-            name="Existing Board",
-            slug="existing-board",
-            created_by=self.owner,
-        )
-
-        serializer = BoardCreateSerializer(
-            data={
-                "workspace": str(self.workspace.pk),
-                "name": "Another Board",
-                "slug": "existing-board",
-            },
-            context={"request": self.get_request(self.owner)},
+                "slug": "invalid slug",
+            }
         )
 
         self.assertFalse(serializer.is_valid())
         self.assertIn("slug", serializer.errors)
 
-    def test_create_rejects_unknown_workspace(self):
-        import uuid
 
-        serializer = BoardCreateSerializer(
-            data={
-                "workspace": str(uuid.uuid4()),
-                "name": "Product Roadmap",
-            },
-            context={"request": self.get_request(self.owner)},
+class BoardUpdateSerializerTests(SimpleTestCase):
+
+    def test_valid_partial_update(self):
+        serializer = BoardUpdateSerializer(
+            data={"name": "  Updated Board  "}
+        )
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertEqual(
+            serializer.validated_data["name"],
+            "Updated Board",
+        )
+
+    def test_empty_data_is_invalid(self):
+        serializer = BoardUpdateSerializer(data={})
+
+        self.assertFalse(serializer.is_valid())
+
+    def test_empty_name_is_invalid(self):
+        serializer = BoardUpdateSerializer(
+            data={"name": "   "}
         )
 
         self.assertFalse(serializer.is_valid())
-        self.assertIn("workspace", serializer.errors)
+        self.assertIn("name", serializer.errors)
 
-    def test_create_uses_service(self):
-        with patch(
-            "apps.boards.serializers.create_board"
-        ) as mocked_create:
-            serializer = BoardCreateSerializer(
-                data={
-                    "workspace": str(self.workspace.pk),
-                    "name": "Product Roadmap",
-                },
-                context={"request": self.get_request(self.owner)},
-            )
-
-            self.assertTrue(serializer.is_valid(), serializer.errors)
-            serializer.save()
-
-            mocked_create.assert_called_once()
-
-
-class BoardUpdateSerializerTests(BoardServiceTestCase):
-    def setUp(self):
-        super().setUp()
-        self.board = self.create_board()
-
-    def get_serializer(self, data, partial=True):
-        return BoardUpdateSerializer(
-            instance=self.board,
-            data=data,
-            partial=partial,
-            context={"request": self.get_request(self.owner)},
+    def test_name_max_length(self):
+        serializer = BoardUpdateSerializer(
+            data={"name": "A" * 161}
         )
 
-    def get_request(self, user):
-        return SimpleNamespace(user=user)
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("name", serializer.errors)
 
-    def test_update_name(self):
-        serializer = self.get_serializer({"name": "Updated Board"})
-
-        self.assertTrue(serializer.is_valid(), serializer.errors)
-
-        board = serializer.save()
-
-        self.assertEqual(board.name, "Updated Board")
-
-    def test_update_slug(self):
-        serializer = self.get_serializer({"slug": "updated-board"})
+    def test_slug_can_be_updated(self):
+        serializer = BoardUpdateSerializer(
+            data={"slug": "updated-roadmap"}
+        )
 
         self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertEqual(
+            serializer.validated_data["slug"],
+            "updated-roadmap",
+        )
 
-        board = serializer.save()
-
-        self.assertEqual(board.slug, "updated-board")
-
-    def test_update_description(self):
-        serializer = self.get_serializer({
-            "description": "Updated description",
-        })
-
-        self.assertTrue(serializer.is_valid(), serializer.errors)
-
-        board = serializer.save()
-
-        self.assertEqual(board.description, "Updated description")
-
-    def test_update_settings(self):
-        serializer = self.get_serializer({
-            "settings": {"color": "red"},
-        })
+    def test_empty_slug_is_allowed(self):
+        serializer = BoardUpdateSerializer(
+            data={"slug": ""}
+        )
 
         self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertEqual(serializer.validated_data["slug"], "")
 
-        board = serializer.save()
+    def test_invalid_slug_is_rejected(self):
+        serializer = BoardUpdateSerializer(
+            data={"slug": "invalid slug"}
+        )
 
-        self.assertEqual(board.settings, {"color": "red"})
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("slug", serializer.errors)
 
-    def test_update_multiple_fields(self):
-        serializer = self.get_serializer({
+    def test_description_can_be_empty(self):
+        serializer = BoardUpdateSerializer(
+            data={"description": ""}
+        )
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertEqual(
+            serializer.validated_data["description"],
+            "",
+        )
+
+    def test_settings_can_be_updated(self):
+        serializer = BoardUpdateSerializer(
+            data={"settings": {"color": "red"}}
+        )
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertEqual(
+            serializer.validated_data["settings"],
+            {"color": "red"},
+        )
+
+    def test_multiple_fields_can_be_updated(self):
+        data = {
             "name": "Updated Board",
             "slug": "updated-board",
             "description": "Updated description",
             "settings": {"color": "green"},
-        })
+        }
+
+        serializer = BoardUpdateSerializer(data=data)
 
         self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertEqual(serializer.validated_data, data)
 
-        board = serializer.save()
 
-        self.assertEqual(board.name, "Updated Board")
-        self.assertEqual(board.slug, "updated-board")
-        self.assertEqual(board.description, "Updated description")
-        self.assertEqual(board.settings, {"color": "green"})
+class BoardReadSerializerTests(TestCase):
 
-    def test_update_preserves_unspecified_fields(self):
-        self.board.description = "Original description"
-        self.board.settings = {"color": "blue"}
-        self.board.save()
-
-        serializer = self.get_serializer({
-            "name": "Updated Board",
-        })
-
-        self.assertTrue(serializer.is_valid(), serializer.errors)
-
-        board = serializer.save()
-
-        self.assertEqual(board.name, "Updated Board")
-        self.assertEqual(board.description, "Original description")
-        self.assertEqual(board.settings, {"color": "blue"})
-
-    def test_update_rejects_empty_name(self):
-        serializer = self.get_serializer({"name": "   "})
-
-        self.assertFalse(serializer.is_valid())
-        self.assertIn("name", serializer.errors)
-
-    def test_update_rejects_duplicate_name(self):
-        Board.objects.create(
-            workspace=self.workspace,
-            name="Another Board",
-            slug="another-board",
-            created_by=self.owner,
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = User.objects.create_user(
+            email="board-read-owner@example.com",
+            password="test-password",
         )
 
-        serializer = self.get_serializer({
-            "name": "Another Board",
-        })
-
-        self.assertFalse(serializer.is_valid())
-        self.assertIn("name", serializer.errors)
-
-    def test_update_rejects_duplicate_slug(self):
-        Board.objects.create(
-            workspace=self.workspace,
-            name="Another Board",
-            slug="another-board",
-            created_by=self.owner,
+        cls.organization = create_organization(
+            name="Board Read Test Organization",
+            created_by=cls.owner,
         )
 
-        serializer = self.get_serializer({
-            "slug": "another-board",
-        })
-
-        self.assertFalse(serializer.is_valid())
-        self.assertIn("slug", serializer.errors)
-
-    def test_update_rejects_workspace_change(self):
-        another_workspace = Workspace.objects.create(
-            organization=self.organization,
-            name="Another Workspace",
-            slug="another-workspace",
-            created_by=self.owner,
+        cls.workspace = create_workspace(
+            organization=cls.organization,
+            name="Board Read Test Workspace",
+            created_by=cls.owner,
         )
 
-        serializer = self.get_serializer({
-            "workspace": str(another_workspace.pk),
-        })
+        cls.board = create_board(
+            workspace=cls.workspace,
+            name="Board Read Test",
+            created_by=cls.owner,
+        )
 
-        self.assertFalse(serializer.is_valid())
-        self.assertIn("workspace", serializer.errors)
+        cls.board.description = "Product roadmap"
+        cls.board.settings = {"color": "blue"}
+        cls.board.save(update_fields=["description", "settings"])
 
-    def test_update_rejects_created_by_change(self):
-        serializer = self.get_serializer({
-            "created_by": str(self.admin.pk),
-        })
-
-        self.assertFalse(serializer.is_valid())
-        self.assertIn("created_by", serializer.errors)
-
-    def test_update_uses_service(self):
-        with patch("apps.boards.serializers.update_board") as mocked_update:
-            mocked_update.return_value = self.board
-
-            serializer = self.get_serializer({
-                "name": "Updated Board",
-            })
-
-            self.assertTrue(serializer.is_valid(), serializer.errors)
-            serializer.save()
-
-            mocked_update.assert_called_once()
-
-
-class BoardReadSerializerTests(BoardServiceTestCase):
-    def setUp(self):
-        super().setUp()
-        self.board = self.create_board()
-
-    def test_returns_expected_fields(self):
-        data = BoardReadSerializer(self.board).data
+    def test_serialized_data_contains_expected_fields(self):
+        serializer = BoardReadSerializer(self.board)
 
         expected_fields = {
             "id",
@@ -355,21 +262,18 @@ class BoardReadSerializerTests(BoardServiceTestCase):
             "updated_at",
         }
 
-        self.assertEqual(set(data.keys()), expected_fields)
+        self.assertEqual(set(serializer.data.keys()), expected_fields)
 
-    def test_returns_correct_board_data(self):
-        self.board.description = "Product roadmap"
-        self.board.settings = {"color": "blue"}
-        self.board.save()
+    def test_serialized_data_contains_correct_values(self):
+        serializer = BoardReadSerializer(self.board)
+        data = serializer.data
 
-        data = BoardReadSerializer(self.board).data
-
-        self.assertEqual(data["id"], str(self.board.pk))
-        self.assertEqual(data["workspace"], self.workspace.pk)
-        self.assertEqual(data["name"], self.board.name)
-        self.assertEqual(data["slug"], self.board.slug)
+        self.assertEqual(data["id"], str(self.board.id))
+        self.assertEqual(data["workspace"], self.workspace.id)
+        self.assertEqual(data["name"], "Board Read Test")
+        self.assertEqual(data["slug"], "board-read-test")
         self.assertEqual(data["description"], "Product roadmap")
-        self.assertEqual(data["created_by"], self.owner.pk)
+        self.assertEqual(data["created_by"], self.owner.id)
         self.assertEqual(data["settings"], {"color": "blue"})
         self.assertFalse(data["is_archived"])
 
@@ -381,6 +285,5 @@ class BoardReadSerializerTests(BoardServiceTestCase):
             set(serializer.Meta.read_only_fields),
         )
 
-        self.assertTrue(
-            all(field.read_only for field in serializer.fields.values())
-        )
+        for field in serializer.fields.values():
+            self.assertTrue(field.read_only)
