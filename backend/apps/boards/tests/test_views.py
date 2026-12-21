@@ -1174,3 +1174,374 @@ class BoardDetailViewTests(APITestCase):
             response.status_code,
             status.HTTP_400_BAD_REQUEST,
         )
+
+
+class BoardArchiveUnarchiveViewTests(APITestCase):
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = User.objects.create_user(
+            email="board-archive-owner@example.com",
+            password="TestPassword123!",
+        )
+
+        cls.member = User.objects.create_user(
+            email="board-archive-member@example.com",
+            password="TestPassword123!",
+        )
+
+        cls.admin = User.objects.create_user(
+            email="board-archive-admin@example.com",
+            password="TestPassword123!",
+        )
+
+        cls.organization = create_organization(
+            name="Board Archive Organization",
+            created_by=cls.owner,
+            membership_policy=MembershipPolicy.PUBLIC,
+        )
+
+        cls.workspace = create_workspace(
+            organization=cls.organization,
+            name="Board Archive Workspace",
+            created_by=cls.owner,
+            membership_policy=MembershipPolicy.PUBLIC,
+        )
+
+        join_organization(
+            organization=cls.organization,
+            user=cls.member,
+        )
+
+        join_workspace(
+            workspace=cls.workspace,
+            user=cls.member,
+        )
+
+        OrganizationMembership.objects.create(
+            organization=cls.organization,
+            user=cls.admin,
+            role=OrganizationRole.MEMBER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        WorkspaceMembership.objects.create(
+            workspace=cls.workspace,
+            user=cls.admin,
+            role=WorkspaceRole.ADMIN,
+            status=WorkspaceMembershipStatus.ACTIVE,
+        )
+
+    def setUp(self):
+        self.board = create_board(
+            workspace=self.workspace,
+            name=f"Board {self._testMethodName}",
+            created_by=self.owner,
+        )
+
+        self.archive_url = (
+            f"/api/boards/{self.board.pk}/archive/"
+        )
+        self.unarchive_url = (
+            f"/api/boards/{self.board.pk}/unarchive/"
+        )
+
+        self.client.force_authenticate(user=self.owner)
+
+    # ------------------------------------------------------------------
+    # Archive permission tests
+    # ------------------------------------------------------------------
+
+    def test_owner_can_archive_board(self):
+        response = self.client.post(self.archive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertTrue(response.data["is_archived"])
+
+        self.board.refresh_from_db()
+        self.assertTrue(self.board.is_archived)
+
+    def test_workspace_admin_can_archive_board(self):
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.post(self.archive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertTrue(response.data["is_archived"])
+
+    def test_member_cannot_archive_board(self):
+        self.client.force_authenticate(user=self.member)
+
+        response = self.client.post(self.archive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_unauthenticated_user_cannot_archive_board(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.client.post(self.archive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    def test_organization_admin_without_workspace_admin_role_cannot_archive_board(self):
+        organization_admin = User.objects.create_user(
+            email="board-archive-org-admin@example.com",
+            password="TestPassword123!",
+        )
+
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=organization_admin,
+            role=OrganizationRole.ADMIN,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        WorkspaceMembership.objects.create(
+            workspace=self.workspace,
+            user=organization_admin,
+            role=WorkspaceRole.MEMBER,
+            status=WorkspaceMembershipStatus.ACTIVE,
+        )
+
+        self.client.force_authenticate(user=organization_admin)
+
+        response = self.client.post(self.archive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    # ------------------------------------------------------------------
+    # Archive validation and state tests
+    # ------------------------------------------------------------------
+
+    def test_already_archived_board_cannot_be_archived_again(self):
+        self.board.is_archived = True
+        self.board.save(update_fields=["is_archived"])
+
+        response = self.client.post(self.archive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_nonexistent_board_cannot_be_archived(self):
+        response = self.client.post(
+            "/api/boards/"
+            "00000000-0000-0000-0000-000000000000/archive/"
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_board_cannot_be_archived(self):
+        self.board.soft_delete()
+
+        response = self.client.post(self.archive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_workspace_prevents_board_archiving(self):
+        self.workspace.soft_delete()
+
+        response = self.client.post(self.archive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_workspace_member_cannot_archive_board(self):
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=self.owner,
+        ).update(
+            status=WorkspaceMembershipStatus.SUSPENDED,
+        )
+
+        response = self.client.post(self.archive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_organization_member_cannot_archive_board(self):
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.owner,
+        ).update(
+            status=OrganizationMembershipStatus.SUSPENDED,
+        )
+
+        response = self.client.post(self.archive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    # ------------------------------------------------------------------
+    # Unarchive permission tests
+    # ------------------------------------------------------------------
+
+    def test_owner_can_unarchive_board(self):
+        self.board.is_archived = True
+        self.board.save(update_fields=["is_archived"])
+
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertFalse(response.data["is_archived"])
+
+        self.board.refresh_from_db()
+        self.assertFalse(self.board.is_archived)
+
+    def test_workspace_admin_can_unarchive_board(self):
+        self.board.is_archived = True
+        self.board.save(update_fields=["is_archived"])
+
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+            response.data,
+        )
+        self.assertFalse(response.data["is_archived"])
+
+    def test_member_cannot_unarchive_board(self):
+        self.board.is_archived = True
+        self.board.save(update_fields=["is_archived"])
+
+        self.client.force_authenticate(user=self.member)
+
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_unauthenticated_user_cannot_unarchive_board(self):
+        self.board.is_archived = True
+        self.board.save(update_fields=["is_archived"])
+
+        self.client.force_authenticate(user=None)
+
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # ------------------------------------------------------------------
+    # Unarchive validation and state tests
+    # ------------------------------------------------------------------
+
+    def test_active_board_cannot_be_unarchived(self):
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_nonexistent_board_cannot_be_unarchived(self):
+        response = self.client.post(
+            "/api/boards/"
+            "00000000-0000-0000-0000-000000000000/unarchive/"
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_board_cannot_be_unarchived(self):
+        self.board.is_archived = True
+        self.board.save(update_fields=["is_archived"])
+        self.board.soft_delete()
+
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_workspace_prevents_board_unarchiving(self):
+        self.board.is_archived = True
+        self.board.save(update_fields=["is_archived"])
+        self.workspace.soft_delete()
+
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_workspace_member_cannot_unarchive_board(self):
+        self.board.is_archived = True
+        self.board.save(update_fields=["is_archived"])
+
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=self.owner,
+        ).update(
+            status=WorkspaceMembershipStatus.SUSPENDED,
+        )
+
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_organization_member_cannot_unarchive_board(self):
+        self.board.is_archived = True
+        self.board.save(update_fields=["is_archived"])
+
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.owner,
+        ).update(
+            status=OrganizationMembershipStatus.SUSPENDED,
+        )
+
+        response = self.client.post(self.unarchive_url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )

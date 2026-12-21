@@ -21,6 +21,8 @@ from .services import (
     get_board_for_read,
     get_workspace_for_board_read,
     update_board,
+    archive_board,
+    unarchive_board
 )
 
 
@@ -111,7 +113,6 @@ class BoardListCreateView(APIView):
         )
 
 
-
 class BoardDetailView(APIView):
     authentication_classes = [CookieJWTAuthentication]
     permission_classes = [IsAuthenticated]
@@ -172,6 +173,52 @@ class BoardDetailView(APIView):
             if hasattr(exc, "message_dict"):
                 raise ValidationError(exc.message_dict) from exc
 
+            raise ValidationError(exc.messages) from exc
+
+        return Response(
+            BoardReadSerializer(board).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class BoardArchiveView(APIView):
+    authentication_classes = [CookieJWTAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        summary="Archive board",
+        responses={200: BoardReadSerializer},
+    )
+    def post(self, request, board_id):
+        try:
+            board = archive_board(
+                board=Board(pk=board_id),
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        return Response(
+            BoardReadSerializer(board).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class BoardUnarchiveView(APIView):
+    authentication_classes = [CookieJWTAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        summary="Unarchive board",
+        responses={200: BoardReadSerializer},
+    )
+    def post(self, request, board_id):
+        try:
+            board = unarchive_board(
+                board=Board(pk=board_id),
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
             raise ValidationError(exc.messages) from exc
 
         return Response(
