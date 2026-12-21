@@ -4,7 +4,6 @@ from django.db import transaction
 from apps.boardlists.models import BoardList, DEFAULT_BOARD_LISTS
 from apps.organizations.models import (
     MembershipStatus as OrganizationMembershipStatus,
-    Organization,
     OrganizationMembership,
 )
 from apps.workspaces.models import (
@@ -13,29 +12,26 @@ from apps.workspaces.models import (
     WorkspaceMembership,
     WorkspaceRole,
 )
-
+from .cache import invalidate_board_collection
 from .models import Board
 
 
 def _get_active_workspace(workspace_id):
     workspace = (
-        Workspace.objects.select_for_update()
+        Workspace.objects.select_related("organization")
+        .select_for_update(of=("self", "organization"))
         .filter(pk=workspace_id)
         .first()
     )
 
-    if workspace is None:
+    if workspace is None or workspace.deleted_at is not None:
         raise ValidationError(
             "Workspace does not exist or is deleted."
         )
 
-    organization = (
-        Organization.objects.select_for_update()
-        .filter(pk=workspace.organization_id)
-        .first()
-    )
+    organization = workspace.organization
 
-    if organization is None:
+    if organization.deleted_at is not None:
         raise ValidationError(
             "Parent organization does not exist or is deleted."
         )
@@ -59,22 +55,22 @@ def _get_board_membership(*, workspace, actor):
             "You must be an active member of the parent organization."
         )
 
-    membership = (
+    workspace_membership = (
         WorkspaceMembership.objects.select_for_update()
         .filter(
-            workspace=workspace,
+            workspace_id=workspace.pk,
             user=actor,
             status=MembershipStatus.ACTIVE,
         )
         .first()
     )
 
-    if membership is None:
+    if workspace_membership is None:
         raise ValidationError(
             "You must be an active member of this workspace."
         )
 
-    return membership
+    return workspace_membership
 
 
 def _require_board_manager(*, workspace, actor):
@@ -92,6 +88,62 @@ def _require_board_manager(*, workspace, actor):
         )
 
     return membership
+
+
+def _get_active_board(board_id):
+    board = (
+        Board.objects.select_for_update()
+        .filter(pk=board_id)
+        .first()
+    )
+
+    if board is None:
+        raise ValidationError(
+            "Board does not exist or is deleted."
+        )
+
+    workspace = _get_active_workspace(board.workspace_id)
+
+    return board, workspace
+
+
+def _get_board_for_delete_or_restore(board_id):
+    board = (
+        Board.all_objects.select_for_update()
+        .filter(pk=board_id)
+        .first()
+    )
+
+    if board is None:
+        raise ValidationError("Board does not exist.")
+
+    workspace = _get_active_workspace(board.workspace_id)
+
+    return board, workspace
+
+
+@transaction.atomic
+def get_board_for_read(*, board_id, actor):
+    board, workspace = _get_active_board(board_id)
+
+    _get_board_membership(
+        workspace=workspace,
+        actor=actor,
+    )
+
+    return board
+
+
+@transaction.atomic
+def get_workspace_for_board_read(*, workspace_id, actor):
+    workspace = _get_active_workspace(workspace_id)
+
+    _get_board_membership(
+        workspace=workspace,
+        actor=actor,
+    )
+
+    return workspace
 
 
 @transaction.atomic
@@ -123,7 +175,6 @@ def create_board(
     if not board.slug:
         board.slug = board.generate_unique_slug()
 
-    board.full_clean()
     board.save()
 
     BoardList.objects.bulk_create(
@@ -135,6 +186,10 @@ def create_board(
             )
             for item in DEFAULT_BOARD_LISTS
         ]
+    )
+
+    invalidate_board_collection(
+        workspace_id=workspace.pk,
     )
 
     return board
@@ -150,18 +205,7 @@ def update_board(
     description=None,
     settings=None,
 ):
-    board = (
-        Board.objects.select_for_update()
-        .filter(pk=board.pk)
-        .first()
-    )
-
-    if board is None:
-        raise ValidationError(
-            "Board does not exist or is deleted."
-        )
-
-    workspace = _get_active_workspace(board.workspace_id)
+    board, workspace = _get_active_board(board.pk)
 
     _require_board_manager(
         workspace=workspace,
@@ -185,26 +229,18 @@ def update_board(
     if settings is not None:
         board.settings = settings
 
-    board.full_clean()
     board.save()
+
+    invalidate_board_collection(
+        workspace_id=workspace.pk,
+    )
 
     return board
 
 
 @transaction.atomic
 def archive_board(*, board, actor):
-    board = (
-        Board.objects.select_for_update()
-        .filter(pk=board.pk)
-        .first()
-    )
-
-    if board is None:
-        raise ValidationError(
-            "Board does not exist or is deleted."
-        )
-
-    workspace = _get_active_workspace(board.workspace_id)
+    board, workspace = _get_active_board(board.pk)
 
     _require_board_manager(
         workspace=workspace,
@@ -217,23 +253,16 @@ def archive_board(*, board, actor):
     board.is_archived = True
     board.save(update_fields=["is_archived", "updated_at"])
 
+    invalidate_board_collection(
+        workspace_id=workspace.pk,
+    )
+
     return board
 
 
 @transaction.atomic
 def unarchive_board(*, board, actor):
-    board = (
-        Board.objects.select_for_update()
-        .filter(pk=board.pk)
-        .first()
-    )
-
-    if board is None:
-        raise ValidationError(
-            "Board does not exist or is deleted."
-        )
-
-    workspace = _get_active_workspace(board.workspace_id)
+    board, workspace = _get_active_board(board.pk)
 
     _require_board_manager(
         workspace=workspace,
@@ -246,24 +275,19 @@ def unarchive_board(*, board, actor):
     board.is_archived = False
     board.save(update_fields=["is_archived", "updated_at"])
 
+    invalidate_board_collection(
+        workspace_id=workspace.pk,
+    )
+
     return board
 
 
 @transaction.atomic
 def delete_board(*, board, actor):
-    board = (
-        Board.all_objects.select_for_update()
-        .filter(pk=board.pk)
-        .first()
-    )
-
-    if board is None:
-        raise ValidationError("Board does not exist.")
+    board, workspace = _get_board_for_delete_or_restore(board.pk)
 
     if board.deleted_at is not None:
         raise ValidationError("Board is already deleted.")
-
-    workspace = _get_active_workspace(board.workspace_id)
 
     _require_board_manager(
         workspace=workspace,
@@ -272,24 +296,19 @@ def delete_board(*, board, actor):
 
     board.soft_delete()
 
+    invalidate_board_collection(
+        workspace_id=workspace.pk,
+    )
+
     return board
 
 
 @transaction.atomic
 def restore_board(*, board, actor):
-    board = (
-        Board.all_objects.select_for_update()
-        .filter(pk=board.pk)
-        .first()
-    )
-
-    if board is None:
-        raise ValidationError("Board does not exist.")
+    board, workspace = _get_board_for_delete_or_restore(board.pk)
 
     if board.deleted_at is None:
         raise ValidationError("Board is not deleted.")
-
-    workspace = _get_active_workspace(board.workspace_id)
 
     _require_board_manager(
         workspace=workspace,
@@ -297,5 +316,9 @@ def restore_board(*, board, actor):
     )
 
     board.restore()
+
+    invalidate_board_collection(
+        workspace_id=workspace.pk,
+    )
 
     return board

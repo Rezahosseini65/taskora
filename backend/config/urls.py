@@ -14,7 +14,12 @@ urlpatterns = [
 
     # Task App
     path("api/tasks/", include("apps.tasks.urls")),
+    
+    #Boardlists App
     path("api/boardlists/", include("apps.boardlists.urls")),
+
+    #Boards App
+    path("api/boards/", include("apps.boards.urls")),
 ]
 
 # Development-only URLs
