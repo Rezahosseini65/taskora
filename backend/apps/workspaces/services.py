@@ -140,6 +140,36 @@ def _invalidate_workspace_collection(*, organization):
     )
 
 
+def get_workspaces_for_read(*, organization_id, actor):
+    organization = (
+        Organization.objects
+        .filter(pk=organization_id)
+        .first()
+    )
+
+    if organization is None:
+        raise ValidationError(
+            "The organization does not exist or is deleted."
+        )
+
+    membership = OrganizationMembership.objects.filter(
+        organization=organization,
+        user=actor,
+        status=OrganizationMembershipStatus.ACTIVE,
+    ).first()
+
+    if membership is None:
+        raise ValidationError(
+            "User must be an active member of the organization."
+        )
+
+    return (
+        Workspace.objects
+        .filter(organization=organization)
+        .order_by("created_at")
+    )
+
+
 # ---------------------------------------------------------------------
 # Workspace creation
 # ---------------------------------------------------------------------

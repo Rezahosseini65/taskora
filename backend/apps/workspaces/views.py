@@ -1,3 +1,129 @@
-from django.shortcuts import render
+from django.core.exceptions import ValidationError as DjangoValidationError
 
-# Create your views here.
+from rest_framework import status
+from rest_framework.exceptions import ValidationError
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from drf_spectacular.utils import OpenApiResponse, extend_schema
+
+from apps.organizations.models import Organization
+from common.authentication.jwt import CookieJWTAuthentication
+
+from .cache import (
+    build_workspace_list_cache_key,
+    get_cached_workspaces,
+    cache_workspaces,
+)
+from .serializers import (
+    WorkspaceReadSerializer,
+    WorkspaceCreateSerializer,
+)
+from .services import (
+    get_workspaces_for_read,
+    create_workspace,
+)
+
+
+class WorkspaceListCreateView(APIView):
+    authentication_classes = [CookieJWTAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        summary="List organization workspaces",
+        description=(
+            "Returns all non-deleted workspaces in an organization. "
+            "The actor must be an active organization member. "
+            "Workspace membership is not required."
+        ),
+        responses={
+            200: WorkspaceReadSerializer(many=True),
+            400: OpenApiResponse(
+                description="Invalid organization or insufficient permissions."
+            ),
+            401: OpenApiResponse(
+                description="Authentication required."
+            ),
+        },
+        tags=["Workspaces"],
+    )
+    def get(self, request, organization_id):
+        try:
+            workspaces = get_workspaces_for_read(
+                organization_id=organization_id,
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        cache_key = build_workspace_list_cache_key(
+            organization_id=organization_id,
+            user_id=request.user.pk,
+        )
+
+        cached_data = get_cached_workspaces(key=cache_key)
+
+        if cached_data is not None:
+            return Response(
+                cached_data,
+                status=status.HTTP_200_OK,
+            )
+
+        data = WorkspaceReadSerializer(
+            workspaces,
+            many=True,
+        ).data
+
+        cache_workspaces(
+            key=cache_key,
+            data=data,
+        )
+
+        return Response(
+            data,
+            status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        operation_id="workspace_create",
+        summary="Create a workspace",
+        description=(
+            "Creates a workspace in the specified organization. "
+            "Only active organization owners and admins can create workspaces. "
+            "The creator becomes the initial active workspace owner."
+        ),
+        request=WorkspaceCreateSerializer,
+        responses={
+            201: WorkspaceReadSerializer,
+            400: OpenApiResponse(
+                description="Invalid workspace data or insufficient permissions."
+            ),
+            401: OpenApiResponse(
+                description="Authentication required."
+            ),
+        },
+        tags=["Workspaces"],
+    )
+    def post(self, request, organization_id):
+        serializer = WorkspaceCreateSerializer(
+            data=request.data,
+        )
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            workspace = create_workspace(
+                organization=Organization(pk=organization_id),
+                created_by=request.user,
+                **serializer.validated_data,
+            )
+        except DjangoValidationError as exc:
+            if hasattr(exc, "message_dict"):
+                raise ValidationError(exc.message_dict) from exc
+
+            raise ValidationError(exc.messages) from exc
+
+        return Response(
+            WorkspaceReadSerializer(workspace).data,
+            status=status.HTTP_201_CREATED,
+        )
