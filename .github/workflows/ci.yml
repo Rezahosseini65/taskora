@@ -8,6 +8,9 @@ on:
       - users
       - organizations
       - workspaces
+      - boards
+      - boardlist
+      - task
 
   pull_request:
     branches:
@@ -16,6 +19,9 @@ on:
       - users
       - organizations
       - workspaces
+      - boards
+      - boardlist
+      - task
 
   workflow_dispatch:
 
