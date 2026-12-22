@@ -43,9 +43,24 @@ def _get_locked_workspace(workspace, *, include_deleted=False):
     """
     Lock the parent organization before locking its workspace.
 
-    Returns the active organization and the requested workspace.
+    The input may be a fully loaded Workspace instance or an instance
+    containing only its primary key.
     """
-    organization = _get_active_organization(workspace.organization_id)
+    workspace_id = getattr(workspace, "pk", workspace)
+
+    organization_id = (
+        Workspace.all_objects
+        .filter(pk=workspace_id)
+        .values_list("organization_id", flat=True)
+        .first()
+    )
+
+    if organization_id is None:
+        raise ValidationError(
+            "The workspace does not exist or is deleted."
+        )
+
+    organization = _get_active_organization(organization_id)
 
     queryset = (
         Workspace.all_objects
@@ -57,7 +72,7 @@ def _get_locked_workspace(workspace, *, include_deleted=False):
         queryset
         .select_for_update()
         .filter(
-            pk=workspace.pk,
+            pk=workspace_id,
             organization=organization,
         )
         .first()
@@ -133,12 +148,20 @@ def _require_workspace_role(*, workspace, user, roles):
 
 def _invalidate_workspace_collection(*, organization):
     """
-    Invalidate the cached Workspace collection after transaction commit.
+    Invalidate the organization workspace collection after commit.
     """
-    invalidate_workspace_collection(
-        organization_id=organization.pk,
+    organization_id = organization.pk
+
+    transaction.on_commit(
+        lambda: invalidate_workspace_collection(
+            organization_id=organization_id,
+        )
     )
 
+
+# ---------------------------------------------------------------------
+# Workspace read
+# ---------------------------------------------------------------------
 
 def get_workspaces_for_read(*, organization_id, actor):
     organization = (
@@ -152,13 +175,13 @@ def get_workspaces_for_read(*, organization_id, actor):
             "The organization does not exist or is deleted."
         )
 
-    membership = OrganizationMembership.objects.filter(
+    is_active_member = OrganizationMembership.objects.filter(
         organization=organization,
         user=actor,
         status=OrganizationMembershipStatus.ACTIVE,
-    ).first()
+    ).exists()
 
-    if membership is None:
+    if not is_active_member:
         raise ValidationError(
             "User must be an active member of the organization."
         )
@@ -168,6 +191,38 @@ def get_workspaces_for_read(*, organization_id, actor):
         .filter(organization=organization)
         .order_by("created_at")
     )
+
+
+def get_workspace_detail(*, workspace_id, actor):
+    workspace = (
+        Workspace.objects
+        .select_related("organization")
+        .filter(pk=workspace_id)
+        .first()
+    )
+
+    if workspace is None:
+        raise ValidationError(
+            "The workspace does not exist or is deleted."
+        )
+
+    if workspace.organization.deleted_at is not None:
+        raise ValidationError(
+            "The organization does not exist or is deleted."
+        )
+
+    is_active_member = OrganizationMembership.objects.filter(
+        organization=workspace.organization,
+        user=actor,
+        status=OrganizationMembershipStatus.ACTIVE,
+    ).exists()
+
+    if not is_active_member:
+        raise ValidationError(
+            "User must be an active member of the organization."
+        )
+
+    return workspace
 
 
 # ---------------------------------------------------------------------
@@ -202,7 +257,6 @@ def create_workspace(*, organization, name, created_by, **extra_fields):
         created_by=created_by,
         **extra_fields,
     )
-
     workspace.save()
 
     WorkspaceMembership.objects.create(
@@ -211,6 +265,46 @@ def create_workspace(*, organization, name, created_by, **extra_fields):
         role=WorkspaceRole.OWNER,
         status=MembershipStatus.ACTIVE,
     )
+
+    _invalidate_workspace_collection(
+        organization=organization,
+    )
+
+    return workspace
+
+
+# ---------------------------------------------------------------------
+# Workspace update
+# ---------------------------------------------------------------------
+
+@transaction.atomic
+def update_workspace(*, workspace, actor, **validated_data):
+    """
+    Update workspace fields.
+
+    Only active workspace owners and admins can update a workspace.
+    Both roles have equal permissions over the editable fields.
+    """
+    organization, workspace = _get_locked_workspace(workspace)
+
+    _require_active_organization_membership(
+        organization=organization,
+        user=actor,
+    )
+
+    _require_workspace_role(
+        workspace=workspace,
+        user=actor,
+        roles=(
+            WorkspaceRole.OWNER,
+            WorkspaceRole.ADMIN,
+        ),
+    )
+
+    for field, value in validated_data.items():
+        setattr(workspace, field, value)
+
+    workspace.save()
 
     _invalidate_workspace_collection(
         organization=organization,
@@ -269,7 +363,6 @@ def join_workspace(*, workspace, user):
                 "joined_at",
             ],
         )
-
     else:
         membership = WorkspaceMembership.objects.create(
             workspace=workspace,
@@ -565,6 +658,12 @@ def change_workspace_member_role(*, workspace, actor, user, new_role):
 
 @transaction.atomic
 def delete_workspace(*, workspace, actor):
+    """
+    Soft-delete a workspace.
+
+    Only active workspace owners and admins can delete it.
+    Child data and membership records are not physically deleted.
+    """
     organization, workspace = _get_locked_workspace(
         workspace,
         include_deleted=True,
@@ -583,7 +682,10 @@ def delete_workspace(*, workspace, actor):
     _require_workspace_role(
         workspace=workspace,
         user=actor,
-        roles=(WorkspaceRole.OWNER,),
+        roles=(
+            WorkspaceRole.OWNER,
+            WorkspaceRole.ADMIN,
+        ),
     )
 
     workspace.soft_delete()
@@ -597,6 +699,11 @@ def delete_workspace(*, workspace, actor):
 
 @transaction.atomic
 def restore_workspace(*, workspace, actor):
+    """
+    Restore a previously soft-deleted workspace.
+
+    Only the active workspace owner can restore it.
+    """
     organization, workspace = _get_locked_workspace(
         workspace,
         include_deleted=True,

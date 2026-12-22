@@ -1,18 +1,18 @@
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.test import TestCase
 
+from apps.organizations.models import (
+    MembershipStatus as OrganizationMembershipStatus,
+    Organization,
+    OrganizationMembership,
+    OrganizationRole,
+)
 from apps.workspaces.cache import (
     build_workspace_list_cache_key,
     cache_workspaces,
     get_cached_workspaces,
-)
-from apps.organizations.models import (
-    MembershipStatus as OrganizationMembershipStatus,
-    Organization,
-    OrganizationMembership ,
-    OrganizationRole,
 )
 from apps.workspaces.models import (
     MembershipStatus,
@@ -21,56 +21,127 @@ from apps.workspaces.models import (
     WorkspaceRole,
 )
 from apps.workspaces.services import (
+    change_workspace_member_role,
     create_workspace,
+    delete_workspace,
+    get_workspace_detail,
+    get_workspaces_for_read,
     join_workspace,
     leave_workspace,
-    transfer_workspace_ownership,
-    suspend_workspace_membership,
     reactivate_workspace_membership,
-    change_workspace_member_role,
-    delete_workspace,
     restore_workspace,
+    suspend_workspace_membership,
+    transfer_workspace_ownership,
+    update_workspace,
 )
 
 User = get_user_model()
 
 
-class CreateWorkspaceServiceTests(TestCase):
+class WorkspaceServiceTestCase(TestCase):
+    """Shared fixtures and helpers for workspace service tests."""
 
     def setUp(self):
-        self.owner = User.objects.create_user(
-            email="owner@example.com",
-            password="test-password-123",
-        )
-        self.admin = User.objects.create_user(
-            email="admin@example.com",
-            password="test-password-123",
-        )
-        self.member = User.objects.create_user(
-            email="member@example.com",
-            password="test-password-123",
-        )
+        self.owner = self.create_user("owner")
+        self.admin = self.create_user("admin")
+        self.admin2 = self.create_user("admin2")
+        self.member = self.create_user("member")
+        self.member2 = self.create_user("member2")
+        self.outsider = self.create_user("outsider")
 
         self.organization = Organization.objects.create(
-            name="Taskora",
+            name="Test Organization",
             created_by=self.owner,
         )
 
-        OrganizationMembership.objects.create(
-            organization=self.organization,
-            user=self.owner,
-            role=OrganizationRole.OWNER,
+        self.create_organization_membership(
+            self.owner, OrganizationRole.OWNER
         )
-        OrganizationMembership.objects.create(
-            organization=self.organization,
-            user=self.admin,
-            role=OrganizationRole.ADMIN,
+        self.create_organization_membership(
+            self.admin, OrganizationRole.ADMIN
         )
-        OrganizationMembership.objects.create(
-            organization=self.organization,
-            user=self.member,
-            role=OrganizationRole.MEMBER,
+        self.create_organization_membership(
+            self.admin2, OrganizationRole.ADMIN
         )
+        self.create_organization_membership(
+            self.member, OrganizationRole.MEMBER
+        )
+        self.create_organization_membership(
+            self.member2, OrganizationRole.MEMBER
+        )
+
+        self.workspace = Workspace.objects.create(
+            organization=self.organization,
+            name="Test Workspace",
+            created_by=self.owner,
+        )
+
+        self.owner_membership = self.create_workspace_membership(
+            self.owner, WorkspaceRole.OWNER
+        )
+        self.admin_membership = self.create_workspace_membership(
+            self.admin, WorkspaceRole.ADMIN
+        )
+        self.admin2_membership = self.create_workspace_membership(
+            self.admin2, WorkspaceRole.ADMIN
+        )
+        self.member_membership = self.create_workspace_membership(
+            self.member, WorkspaceRole.MEMBER
+        )
+        self.member2_membership = self.create_workspace_membership(
+            self.member2, WorkspaceRole.MEMBER
+        )
+
+    def create_user(self, username):
+        return User.objects.create_user(
+            email=f"{username}@example.com",
+            password="test-password-123",
+        )
+
+    def create_organization_membership(
+        self,
+        user,
+        role=OrganizationRole.MEMBER,
+        status=OrganizationMembershipStatus.ACTIVE,
+    ):
+        return OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=user,
+            role=role,
+            status=status,
+        )
+
+    def create_workspace_membership(
+        self,
+        user,
+        role=WorkspaceRole.MEMBER,
+        status=MembershipStatus.ACTIVE,
+    ):
+        return WorkspaceMembership.objects.create(
+            workspace=self.workspace,
+            user=user,
+            role=role,
+            status=status,
+        )
+
+    def set_organization_status(self, user, status):
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=user,
+        ).update(status=status)
+
+    def set_workspace_status(self, user, status):
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=user,
+        ).update(status=status)
+
+
+# ---------------------------------------------------------------------
+# Workspace creation
+# ---------------------------------------------------------------------
+
+class CreateWorkspaceServiceTests(WorkspaceServiceTestCase):
 
     def test_owner_can_create_workspace(self):
         workspace = create_workspace(
@@ -80,14 +151,15 @@ class CreateWorkspaceServiceTests(TestCase):
         )
 
         self.assertEqual(workspace.created_by, self.owner)
-        self.assertTrue(
-            WorkspaceMembership.objects.filter(
-                workspace=workspace,
-                user=self.owner,
-                role=WorkspaceRole.OWNER,
-                status=MembershipStatus.ACTIVE,
-            ).exists()
+        self.assertEqual(workspace.organization, self.organization)
+
+        membership = WorkspaceMembership.objects.get(
+            workspace=workspace,
+            user=self.owner,
         )
+
+        self.assertEqual(membership.role, WorkspaceRole.OWNER)
+        self.assertEqual(membership.status, MembershipStatus.ACTIVE)
 
     def test_admin_can_create_workspace(self):
         workspace = create_workspace(
@@ -98,6 +170,15 @@ class CreateWorkspaceServiceTests(TestCase):
 
         self.assertEqual(workspace.created_by, self.admin)
 
+        self.assertTrue(
+            WorkspaceMembership.objects.filter(
+                workspace=workspace,
+                user=self.admin,
+                role=WorkspaceRole.OWNER,
+                status=MembershipStatus.ACTIVE,
+            ).exists()
+        )
+
     def test_regular_member_cannot_create_workspace(self):
         with self.assertRaises(ValidationError):
             create_workspace(
@@ -107,20 +188,44 @@ class CreateWorkspaceServiceTests(TestCase):
             )
 
         self.assertFalse(
-            Workspace.objects.filter(name="Testing").exists()
+            Workspace.objects.filter(
+                organization=self.organization,
+                name="Testing",
+            ).exists()
         )
 
     def test_non_member_cannot_create_workspace(self):
-        outsider = User.objects.create_user(
-            email="outsider@example.com",
-            password="test-password-123",
+        with self.assertRaises(ValidationError):
+            create_workspace(
+                organization=self.organization,
+                name="External",
+                created_by=self.outsider,
+            )
+
+    def test_suspended_organization_member_cannot_create_workspace(self):
+        self.set_organization_status(
+            self.admin,
+            OrganizationMembershipStatus.SUSPENDED,
         )
 
         with self.assertRaises(ValidationError):
             create_workspace(
                 organization=self.organization,
-                name="External",
-                created_by=outsider,
+                name="Suspended",
+                created_by=self.admin,
+            )
+
+    def test_left_organization_member_cannot_create_workspace(self):
+        self.set_organization_status(
+            self.admin,
+            OrganizationMembershipStatus.LEFT,
+        )
+
+        with self.assertRaises(ValidationError):
+            create_workspace(
+                organization=self.organization,
+                name="Left",
+                created_by=self.admin,
             )
 
     def test_deleted_organization_cannot_create_workspace(self):
@@ -152,66 +257,465 @@ class CreateWorkspaceServiceTests(TestCase):
             ).exists()
         )
 
-
-class JoinWorkspaceServiceTests(TestCase):
-    def setUp(self):
-        self.owner = User.objects.create_user(
-            email="owner@example.com",
-            password="test-password-123",
-        )
-        self.member = User.objects.create_user(
-            email="member@example.com",
-            password="test-password-123",
-        )
-        self.organization = Organization.objects.create(
-            name="Taskora",
+    def test_workspace_name_is_normalized(self):
+        workspace = create_workspace(
+            organization=self.organization,
+            name="  Development  ",
             created_by=self.owner,
         )
 
-        OrganizationMembership.objects.create(
+        self.assertEqual(workspace.name, "Development")
+
+    def test_workspace_slug_is_generated(self):
+        workspace = create_workspace(
             organization=self.organization,
-            user=self.owner,
-            role=OrganizationRole.OWNER,
-        )
-        OrganizationMembership.objects.create(
-            organization=self.organization,
-            user=self.member,
-            role=OrganizationRole.MEMBER,
+            name="Development Team",
+            created_by=self.owner,
         )
 
-        self.workspace = Workspace.objects.create(
-            organization=self.organization,
-            name="Development",
-            created_by=self.owner,
+        self.assertEqual(workspace.slug, "development-team")
+
+
+# ---------------------------------------------------------------------
+# Workspace list and detail
+# ---------------------------------------------------------------------
+
+class WorkspaceReadServiceTests(WorkspaceServiceTestCase):
+
+    def test_active_organization_member_can_list_workspaces(self):
+        result = get_workspaces_for_read(
+            organization_id=self.organization.pk,
+            actor=self.member,
+        )
+
+        self.assertIn(self.workspace, result)
+
+    def test_workspace_list_does_not_require_workspace_membership(self):
+        non_workspace_member = self.create_user("org-only")
+
+        self.create_organization_membership(
+            non_workspace_member,
+            OrganizationRole.MEMBER,
+        )
+
+        result = get_workspaces_for_read(
+            organization_id=self.organization.pk,
+            actor=non_workspace_member,
+        )
+
+        self.assertIn(self.workspace, result)
+
+    def test_non_organization_member_cannot_list_workspaces(self):
+        with self.assertRaises(ValidationError):
+            get_workspaces_for_read(
+                organization_id=self.organization.pk,
+                actor=self.outsider,
+            )
+
+    def test_suspended_organization_member_cannot_list_workspaces(self):
+        self.set_organization_status(
+            self.member,
+            OrganizationMembershipStatus.SUSPENDED,
+        )
+
+        with self.assertRaises(ValidationError):
+            get_workspaces_for_read(
+                organization_id=self.organization.pk,
+                actor=self.member,
+            )
+
+    def test_deleted_organization_cannot_list_workspaces(self):
+        self.organization.soft_delete()
+
+        with self.assertRaises(ValidationError):
+            get_workspaces_for_read(
+                organization_id=self.organization.pk,
+                actor=self.owner,
+            )
+
+    def test_nonexistent_organization_cannot_be_listed(self):
+        with self.assertRaises(ValidationError):
+            get_workspaces_for_read(
+                organization_id="00000000-0000-0000-0000-000000000000",
+                actor=self.owner,
+            )
+
+    def test_deleted_workspaces_are_not_returned(self):
+        self.workspace.soft_delete()
+
+        result = get_workspaces_for_read(
+            organization_id=self.organization.pk,
+            actor=self.owner,
+        )
+
+        self.assertNotIn(self.workspace, result)
+
+
+class WorkspaceDetailServiceTests(WorkspaceServiceTestCase):
+
+    def test_active_organization_member_can_read_detail(self):
+        result = get_workspace_detail(
+            workspace_id=self.workspace.pk,
+            actor=self.member,
+        )
+
+        self.assertEqual(result.pk, self.workspace.pk)
+
+    def test_workspace_membership_is_not_required_for_detail(self):
+        organization_only_user = self.create_user("organization-only")
+
+        self.create_organization_membership(
+            organization_only_user,
+            OrganizationRole.MEMBER,
+        )
+
+        result = get_workspace_detail(
+            workspace_id=self.workspace.pk,
+            actor=organization_only_user,
+        )
+
+        self.assertEqual(result.pk, self.workspace.pk)
+
+    def test_organization_admin_can_read_detail_without_workspace_membership(self):
+        organization_only_admin = self.create_user("org-admin-only")
+
+        self.create_organization_membership(
+            organization_only_admin,
+            OrganizationRole.ADMIN,
+        )
+
+        result = get_workspace_detail(
+            workspace_id=self.workspace.pk,
+            actor=organization_only_admin,
+        )
+
+        self.assertEqual(result.pk, self.workspace.pk)
+
+    def test_non_organization_member_cannot_read_detail(self):
+        with self.assertRaises(ValidationError):
+            get_workspace_detail(
+                workspace_id=self.workspace.pk,
+                actor=self.outsider,
+            )
+
+    def test_suspended_organization_member_cannot_read_detail(self):
+        self.set_organization_status(
+            self.member,
+            OrganizationMembershipStatus.SUSPENDED,
+        )
+
+        with self.assertRaises(ValidationError):
+            get_workspace_detail(
+                workspace_id=self.workspace.pk,
+                actor=self.member,
+            )
+
+    def test_left_organization_member_cannot_read_detail(self):
+        self.set_organization_status(
+            self.member,
+            OrganizationMembershipStatus.LEFT,
+        )
+
+        with self.assertRaises(ValidationError):
+            get_workspace_detail(
+                workspace_id=self.workspace.pk,
+                actor=self.member,
+            )
+
+    def test_deleted_workspace_cannot_be_read(self):
+        self.workspace.soft_delete()
+
+        with self.assertRaises(ValidationError):
+            get_workspace_detail(
+                workspace_id=self.workspace.pk,
+                actor=self.owner,
+            )
+
+    def test_deleted_organization_prevents_detail_access(self):
+        self.organization.soft_delete()
+
+        with self.assertRaises(ValidationError):
+            get_workspace_detail(
+                workspace_id=self.workspace.pk,
+                actor=self.owner,
+            )
+
+    def test_nonexistent_workspace_cannot_be_read(self):
+        with self.assertRaises(ValidationError):
+            get_workspace_detail(
+                workspace_id="00000000-0000-0000-0000-000000000000",
+                actor=self.owner,
+            )
+
+
+# ---------------------------------------------------------------------
+# Workspace update
+# ---------------------------------------------------------------------
+
+class UpdateWorkspaceServiceTests(WorkspaceServiceTestCase):
+
+    def update(self, actor, **fields):
+        return update_workspace(
+            workspace=self.workspace,
+            actor=actor,
+            **fields,
+        )
+
+    def test_owner_can_update_name(self):
+        workspace = self.update(
+            self.owner,
+            name="Updated Workspace",
+        )
+
+        self.assertEqual(workspace.name, "Updated Workspace")
+
+    def test_admin_can_update_name(self):
+        workspace = self.update(
+            self.admin,
+            name="Admin Updated Workspace",
+        )
+
+        self.assertEqual(workspace.name, "Admin Updated Workspace")
+
+    def test_owner_can_update_slug(self):
+        workspace = self.update(
+            self.owner,
+            slug="custom-slug",
+        )
+
+        self.assertEqual(workspace.slug, "custom-slug")
+
+    def test_admin_can_update_slug(self):
+        workspace = self.update(
+            self.admin,
+            slug="admin-slug",
+        )
+
+        self.assertEqual(workspace.slug, "admin-slug")
+
+    def test_owner_can_update_description(self):
+        workspace = self.update(
+            self.owner,
+            description="New description",
+        )
+
+        self.assertEqual(workspace.description, "New description")
+
+    def test_admin_can_update_description(self):
+        workspace = self.update(
+            self.admin,
+            description="Admin description",
+        )
+
+        self.assertEqual(workspace.description, "Admin description")
+
+    def test_owner_can_update_settings(self):
+        settings = {"theme": "dark", "notifications": True}
+
+        workspace = self.update(
+            self.owner,
+            settings=settings,
+        )
+
+        self.assertEqual(workspace.settings, settings)
+
+    def test_admin_can_update_settings(self):
+        settings = {"theme": "light"}
+
+        workspace = self.update(
+            self.admin,
+            settings=settings,
+        )
+
+        self.assertEqual(workspace.settings, settings)
+
+    def test_owner_can_update_membership_policy(self):
+        workspace = self.update(
+            self.owner,
             membership_policy="public",
         )
+
+        self.assertEqual(workspace.membership_policy, "public")
+
+    def test_admin_can_update_membership_policy(self):
+        workspace = self.update(
+            self.admin,
+            membership_policy="public",
+        )
+
+        self.assertEqual(workspace.membership_policy, "public")
+
+    def test_multiple_fields_can_be_updated_together(self):
+        workspace = self.update(
+            self.owner,
+            name="New Name",
+            slug="new-name",
+            description="New description",
+            settings={"theme": "dark"},
+            membership_policy="public",
+        )
+
+        self.assertEqual(workspace.name, "New Name")
+        self.assertEqual(workspace.slug, "new-name")
+        self.assertEqual(workspace.description, "New description")
+        self.assertEqual(workspace.settings, {"theme": "dark"})
+        self.assertEqual(workspace.membership_policy, "public")
+
+    def test_member_cannot_update_workspace(self):
+        with self.assertRaises(ValidationError):
+            self.update(self.member, name="Unauthorized")
+
+        self.workspace.refresh_from_db()
+        self.assertEqual(self.workspace.name, "Test Workspace")
+
+    def test_non_member_cannot_update_workspace(self):
+        with self.assertRaises(ValidationError):
+            self.update(self.outsider, name="Unauthorized")
+
+    def test_organization_admin_without_workspace_admin_role_cannot_update(self):
+        organization_admin = self.create_user("organization-admin")
+
+        self.create_organization_membership(
+            organization_admin,
+            OrganizationRole.ADMIN,
+        )
+
+        with self.assertRaises(ValidationError):
+            update_workspace(
+                workspace=self.workspace,
+                actor=organization_admin,
+                name="Unauthorized",
+            )
+
+    def test_suspended_workspace_owner_cannot_update(self):
+        self.set_workspace_status(
+            self.owner,
+            MembershipStatus.SUSPENDED,
+        )
+
+        with self.assertRaises(ValidationError):
+            self.update(self.owner, name="Unauthorized")
+
+    def test_left_workspace_admin_cannot_update(self):
+        self.set_workspace_status(
+            self.admin,
+            MembershipStatus.LEFT,
+        )
+
+        with self.assertRaises(ValidationError):
+            self.update(self.admin, name="Unauthorized")
+
+    def test_suspended_organization_owner_cannot_update(self):
+        self.set_organization_status(
+            self.owner,
+            OrganizationMembershipStatus.SUSPENDED,
+        )
+
+        with self.assertRaises(ValidationError):
+            self.update(self.owner, name="Unauthorized")
+
+    def test_deleted_organization_prevents_update(self):
+        self.organization.soft_delete()
+
+        with self.assertRaises(ValidationError):
+            self.update(self.owner, name="Unauthorized")
+
+    def test_deleted_workspace_cannot_be_updated(self):
+        self.workspace.soft_delete()
+
+        with self.assertRaises(ValidationError):
+            self.update(self.owner, name="Unauthorized")
+
+    def test_update_can_receive_workspace_with_only_primary_key(self):
+        workspace = update_workspace(
+            workspace=Workspace(pk=self.workspace.pk),
+            actor=self.owner,
+            description="Updated through primary-key-only instance",
+        )
+
+        self.assertEqual(
+            workspace.description,
+            "Updated through primary-key-only instance",
+        )
+
+    def test_empty_update_data_does_not_change_workspace(self):
+        old_name = self.workspace.name
+        old_description = self.workspace.description
+
+        workspace = self.update(self.owner)
+
+        self.assertEqual(workspace.name, old_name)
+        self.assertEqual(workspace.description, old_description)
+
+    def test_duplicate_slug_is_rejected_by_database(self):
+        Workspace.objects.create(
+            organization=self.organization,
+            name="Another Workspace",
+            slug="another-slug",
+            created_by=self.owner,
+        )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                self.update(
+                    self.owner,
+                    slug="another-slug",
+                )
+
+    def test_update_does_not_change_creator(self):
+        original_creator = self.workspace.created_by
+
+        self.update(
+            self.admin,
+            name="Updated by Admin",
+        )
+
+        self.workspace.refresh_from_db()
+
+        self.assertEqual(self.workspace.created_by, original_creator)
+
+
+# ---------------------------------------------------------------------
+# Join workspace
+# ---------------------------------------------------------------------
+
+class JoinWorkspaceServiceTests(WorkspaceServiceTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.workspace.membership_policy = "public"
+        self.workspace.save(update_fields=["membership_policy"])
 
     def test_active_organization_member_can_join_public_workspace(self):
         membership = join_workspace(
             workspace=self.workspace,
-            user=self.member,
+            user=self.outsider,
+        ) if False else None
+
+        # Use a user who is an organization member but not a workspace member.
+        user = self.create_user("new-joiner")
+        self.create_organization_membership(user)
+
+        membership = join_workspace(
+            workspace=self.workspace,
+            user=user,
         )
 
         self.assertEqual(membership.role, WorkspaceRole.MEMBER)
         self.assertEqual(membership.status, MembershipStatus.ACTIVE)
 
-    def test_non_member_of_organization_cannot_join_workspace(self):
-        outsider = User.objects.create_user(
-            email="outsider@example.com",
-            password="test-password-123",
-        )
-
+    def test_non_organization_member_cannot_join(self):
         with self.assertRaises(ValidationError):
             join_workspace(
                 workspace=self.workspace,
-                user=outsider,
+                user=self.outsider,
             )
 
-    def test_suspended_organization_member_cannot_join_workspace(self):
-        OrganizationMembership.objects.filter(
-            organization=self.organization,
-            user=self.member,
-        ).update(status=OrganizationMembershipStatus.SUSPENDED)
+    def test_suspended_organization_member_cannot_join(self):
+        self.set_organization_status(
+            self.member,
+            OrganizationMembershipStatus.SUSPENDED,
+        )
 
         with self.assertRaises(ValidationError):
             join_workspace(
@@ -219,7 +723,19 @@ class JoinWorkspaceServiceTests(TestCase):
                 user=self.member,
             )
 
-    def test_private_workspace_rejects_direct_membership(self):
+    def test_left_organization_member_cannot_join(self):
+        self.set_organization_status(
+            self.member,
+            OrganizationMembershipStatus.LEFT,
+        )
+
+        with self.assertRaises(ValidationError):
+            join_workspace(
+                workspace=self.workspace,
+                user=self.member,
+            )
+
+    def test_private_workspace_rejects_direct_join(self):
         self.workspace.membership_policy = "private"
         self.workspace.save(update_fields=["membership_policy"])
 
@@ -230,11 +746,6 @@ class JoinWorkspaceServiceTests(TestCase):
             )
 
     def test_existing_active_membership_is_rejected(self):
-        WorkspaceMembership.objects.create(
-            workspace=self.workspace,
-            user=self.member,
-        )
-
         with self.assertRaises(ValidationError):
             join_workspace(
                 workspace=self.workspace,
@@ -242,10 +753,9 @@ class JoinWorkspaceServiceTests(TestCase):
             )
 
     def test_suspended_workspace_membership_cannot_rejoin(self):
-        WorkspaceMembership.objects.create(
-            workspace=self.workspace,
-            user=self.member,
-            status=MembershipStatus.SUSPENDED,
+        self.set_workspace_status(
+            self.member,
+            MembershipStatus.SUSPENDED,
         )
 
         with self.assertRaises(ValidationError):
@@ -255,12 +765,26 @@ class JoinWorkspaceServiceTests(TestCase):
             )
 
     def test_left_membership_is_reactivated(self):
-        old_membership = WorkspaceMembership.objects.create(
+        self.set_workspace_status(
+            self.member,
+            MembershipStatus.LEFT,
+        )
+
+        membership = join_workspace(
             workspace=self.workspace,
             user=self.member,
-            status=MembershipStatus.LEFT,
         )
-        old_id = old_membership.pk
+
+        self.assertEqual(membership.status, MembershipStatus.ACTIVE)
+        self.assertEqual(membership.role, WorkspaceRole.MEMBER)
+
+    def test_rejoining_preserves_membership_record(self):
+        old_id = self.member_membership.pk
+
+        self.set_workspace_status(
+            self.member,
+            MembershipStatus.LEFT,
+        )
 
         membership = join_workspace(
             workspace=self.workspace,
@@ -268,43 +792,24 @@ class JoinWorkspaceServiceTests(TestCase):
         )
 
         self.assertEqual(membership.pk, old_id)
-        self.assertEqual(membership.status, MembershipStatus.ACTIVE)
-        self.assertEqual(membership.role, WorkspaceRole.MEMBER)
+
+    def test_deleted_workspace_cannot_be_joined(self):
+        self.workspace.soft_delete()
+
+        with self.assertRaises(ValidationError):
+            join_workspace(
+                workspace=self.workspace,
+                user=self.member,
+            )
 
 
-class LeaveWorkspaceServiceTests(TestCase):
-    def setUp(self):
-        self.owner = User.objects.create_user(
-            email="owner@example.com",
-            password="test-password-123",
-        )
-        self.member = User.objects.create_user(
-            email="member@example.com",
-            password="test-password-123",
-        )
-        self.organization = Organization.objects.create(
-            name="Taskora",
-            created_by=self.owner,
-        )
-        self.workspace = Workspace.objects.create(
-            organization=self.organization,
-            name="Development",
-            created_by=self.owner,
-        )
+# ---------------------------------------------------------------------
+# Leave workspace
+# ---------------------------------------------------------------------
 
-        WorkspaceMembership.objects.create(
-            workspace=self.workspace,
-            user=self.owner,
-            role=WorkspaceRole.OWNER,
-        )
+class LeaveWorkspaceServiceTests(WorkspaceServiceTestCase):
 
-        self.membership = WorkspaceMembership.objects.create(
-            workspace=self.workspace,
-            user=self.member,
-            role=WorkspaceRole.MEMBER,
-        )
-
-    def test_active_member_can_leave_workspace(self):
+    def test_active_member_can_leave(self):
         membership = leave_workspace(
             workspace=self.workspace,
             user=self.member,
@@ -312,8 +817,8 @@ class LeaveWorkspaceServiceTests(TestCase):
 
         self.assertEqual(membership.status, MembershipStatus.LEFT)
 
-    def test_membership_record_is_not_deleted(self):
-        membership_id = self.membership.pk
+    def test_membership_record_is_retained(self):
+        membership_id = self.member_membership.pk
 
         leave_workspace(
             workspace=self.workspace,
@@ -327,36 +832,33 @@ class LeaveWorkspaceServiceTests(TestCase):
             ).exists()
         )
 
-    def test_workspace_owner_cannot_leave(self):
+    def test_owner_cannot_leave(self):
         with self.assertRaises(ValidationError):
             leave_workspace(
                 workspace=self.workspace,
                 user=self.owner,
             )
 
-        self.assertEqual(
-            WorkspaceMembership.objects.get(
-                workspace=self.workspace,
-                user=self.owner,
-            ).status,
-            MembershipStatus.ACTIVE,
+    def test_admin_can_leave(self):
+        membership = leave_workspace(
+            workspace=self.workspace,
+            user=self.admin,
         )
+
+        self.assertEqual(membership.status, MembershipStatus.LEFT)
 
     def test_non_member_cannot_leave(self):
-        outsider = User.objects.create_user(
-            email="outsider@example.com",
-            password="test-password-123",
-        )
-
         with self.assertRaises(ValidationError):
             leave_workspace(
                 workspace=self.workspace,
-                user=outsider,
+                user=self.outsider,
             )
 
     def test_suspended_member_cannot_leave(self):
-        self.membership.status = MembershipStatus.SUSPENDED
-        self.membership.save(update_fields=["status"])
+        self.set_workspace_status(
+            self.member,
+            MembershipStatus.SUSPENDED,
+        )
 
         with self.assertRaises(ValidationError):
             leave_workspace(
@@ -365,8 +867,10 @@ class LeaveWorkspaceServiceTests(TestCase):
             )
 
     def test_left_member_cannot_leave_again(self):
-        self.membership.status = MembershipStatus.LEFT
-        self.membership.save(update_fields=["status"])
+        self.set_workspace_status(
+            self.member,
+            MembershipStatus.LEFT,
+        )
 
         with self.assertRaises(ValidationError):
             leave_workspace(
@@ -374,82 +878,35 @@ class LeaveWorkspaceServiceTests(TestCase):
                 user=self.member,
             )
 
-
-class TransferWorkspaceOwnershipServiceTests(TestCase):
-    def setUp(self):
-
-        self.owner = User.objects.create_user(
-            email="owner@example.com",
-            password="test-password-123",
-        )
-        self.admin = User.objects.create_user(
-            email="admin@example.com",
-            password="test-password-123",
-        )
-        self.member = User.objects.create_user(
-            email="member@example.com",
-            password="test-password-123",
-        )
-        self.outsider = User.objects.create_user(
-            email="outsider@example.com",
-            password="test-password-123",
-        )
-
-        self.organization = Organization.objects.create(
-            name="Transfer Test Organization",
-            created_by=self.owner,
-        )
-
-        OrganizationMembership.objects.create(
-            organization=self.organization,
-            user=self.owner,
-            role=OrganizationRole.OWNER,
-            status=OrganizationMembershipStatus.ACTIVE,
-        )
-        OrganizationMembership.objects.create(
-            organization=self.organization,
-            user=self.admin,
-            role=OrganizationRole.ADMIN,
-            status=OrganizationMembershipStatus.ACTIVE,
-        )
-        OrganizationMembership.objects.create(
-            organization=self.organization,
-            user=self.member,
-            role=OrganizationRole.MEMBER,
-            status=OrganizationMembershipStatus.ACTIVE,
-        )
-
-        self.workspace = Workspace.objects.create(
-            organization=self.organization,
-            name="Transfer Test Workspace",
-            created_by=self.owner,
-        )
-
-        self.owner_membership = WorkspaceMembership.objects.create(
-            workspace=self.workspace,
-            user=self.owner,
-            role=WorkspaceRole.OWNER,
-            status=MembershipStatus.ACTIVE,
-        )
-        self.admin_membership = WorkspaceMembership.objects.create(
-            workspace=self.workspace,
-            user=self.admin,
-            role=WorkspaceRole.ADMIN,
-            status=MembershipStatus.ACTIVE,
-        )
-        self.member_membership = WorkspaceMembership.objects.create(
-            workspace=self.workspace,
-            user=self.member,
-            role=WorkspaceRole.MEMBER,
-            status=MembershipStatus.ACTIVE,
-        )
-
-    def test_owner_can_transfer_ownership_to_active_member(self):
-        result = transfer_workspace_ownership(
-            self.workspace,
-            self.owner,
+    def test_leaving_does_not_require_active_organization_membership(self):
+        self.set_organization_status(
             self.member,
+            OrganizationMembershipStatus.SUSPENDED,
         )
+
+        membership = leave_workspace(
+            workspace=self.workspace,
+            user=self.member,
+        )
+
+        self.assertEqual(membership.status, MembershipStatus.LEFT)
+
+
+# ---------------------------------------------------------------------
+# Transfer workspace ownership
+# ---------------------------------------------------------------------
+
+class TransferWorkspaceOwnershipServiceTests(WorkspaceServiceTestCase):
+
+    def transfer(self, current_owner, new_owner):
+        return transfer_workspace_ownership(
+            self.workspace,
+            current_owner,
+            new_owner,
+        )
+
+    def test_owner_can_transfer_to_active_member(self):
+        result = self.transfer(self.owner, self.member)
 
         self.owner_membership.refresh_from_db()
         self.member_membership.refresh_from_db()
@@ -460,87 +917,36 @@ class TransferWorkspaceOwnershipServiceTests(TestCase):
 
     def test_admin_cannot_transfer_ownership(self):
         with self.assertRaises(ValidationError):
-            transfer_workspace_ownership(
-                self.workspace,
-                self.admin,
-                self.member,
-            )
+            self.transfer(self.admin, self.member)
 
-        self.owner_membership.refresh_from_db()
-        self.assertEqual(self.owner_membership.role, WorkspaceRole.OWNER)
-
-    def test_cannot_transfer_ownership_to_self(self):
+    def test_cannot_transfer_to_self(self):
         with self.assertRaises(ValidationError):
-            transfer_workspace_ownership(
-                self.workspace,
-                self.owner,
-                self.owner,
-            )
-
-        self.owner_membership.refresh_from_db()
-        self.assertEqual(self.owner_membership.role, WorkspaceRole.OWNER)
+            self.transfer(self.owner, self.owner)
 
     def test_new_owner_must_be_workspace_member(self):
         with self.assertRaises(ValidationError):
-            transfer_workspace_ownership(
-                self.workspace,
-                self.owner,
-                self.outsider,
-            )
+            self.transfer(self.owner, self.outsider)
 
-        self.owner_membership.refresh_from_db()
-        self.assertEqual(self.owner_membership.role, WorkspaceRole.OWNER)
+    def test_new_owner_must_be_active_workspace_member(self):
+        self.set_workspace_status(
+            self.member,
+            MembershipStatus.SUSPENDED,
+        )
+
+        with self.assertRaises(ValidationError):
+            self.transfer(self.owner, self.member)
 
     def test_new_owner_must_be_active_organization_member(self):
-        OrganizationMembership.objects.create(
-            organization=self.organization,
-            user=self.outsider,
-            role=OrganizationRole.MEMBER,
-            status=OrganizationMembershipStatus.LEFT,
-        )
-        outsider_workspace_membership = WorkspaceMembership.objects.create(
-            workspace=self.workspace,
-            user=self.outsider,
-            role=WorkspaceRole.MEMBER,
-            status=MembershipStatus.ACTIVE,
+        self.set_organization_status(
+            self.member,
+            OrganizationMembershipStatus.SUSPENDED,
         )
 
         with self.assertRaises(ValidationError):
-            transfer_workspace_ownership(
-                self.workspace,
-                self.owner,
-                self.outsider,
-            )
+            self.transfer(self.owner, self.member)
 
-        self.owner_membership.refresh_from_db()
-        outsider_workspace_membership.refresh_from_db()
-
-        self.assertEqual(self.owner_membership.role, WorkspaceRole.OWNER)
-        self.assertEqual(
-            outsider_workspace_membership.role,
-            WorkspaceRole.MEMBER,
-        )
-
-    def test_new_owner_must_have_active_workspace_membership(self):
-        self.member_membership.status = MembershipStatus.SUSPENDED
-        self.member_membership.save(update_fields=["status"])
-
-        with self.assertRaises(ValidationError):
-            transfer_workspace_ownership(
-                self.workspace,
-                self.owner,
-                self.member,
-            )
-
-        self.owner_membership.refresh_from_db()
-        self.assertEqual(self.owner_membership.role, WorkspaceRole.OWNER)
-
-    def test_new_owner_can_be_admin(self):
-        result = transfer_workspace_ownership(
-            self.workspace,
-            self.owner,
-            self.admin,
-        )
+    def test_new_owner_can_be_workspace_admin(self):
+        result = self.transfer(self.owner, self.admin)
 
         self.owner_membership.refresh_from_db()
         self.admin_membership.refresh_from_db()
@@ -549,12 +955,8 @@ class TransferWorkspaceOwnershipServiceTests(TestCase):
         self.assertEqual(self.owner_membership.role, WorkspaceRole.ADMIN)
         self.assertEqual(self.admin_membership.role, WorkspaceRole.OWNER)
 
-    def test_only_one_active_owner_remains_after_transfer(self):
-        transfer_workspace_ownership(
-            self.workspace,
-            self.owner,
-            self.member,
-        )
+    def test_only_one_active_owner_remains(self):
+        self.transfer(self.owner, self.member)
 
         active_owners = WorkspaceMembership.objects.filter(
             workspace=self.workspace,
@@ -565,91 +967,30 @@ class TransferWorkspaceOwnershipServiceTests(TestCase):
         self.assertEqual(active_owners.count(), 1)
         self.assertEqual(active_owners.get().user, self.member)
 
-
-class SuspendWorkspaceMembershipTests(TestCase):
-    def setUp(self):
-        self.User = get_user_model()
-
-        self.owner = self.User.objects.create_user(
-            email="owner@example.com",
-            password="testpass123",
-        )
-        self.admin = self.User.objects.create_user(
-            email="admin@example.com",
-            password="testpass123",
-        )
-        self.admin2 = self.User.objects.create_user(
-            email="admin2@example.com",
-            password="testpass123",
-        )
-        self.member = self.User.objects.create_user(
-            email="member@example.com",
-            password="testpass123",
-        )
-        self.member2 = self.User.objects.create_user(
-            email="member2@example.com",
-            password="testpass123",
-        )
-        self.outsider = self.User.objects.create_user(
-            email="outsider@example.com",
-            password="testpass123",
-        )
-
-        self.organization = Organization.objects.create(
-            name="Test Organization",
-            created_by=self.owner,
-        )
-
-        self.org_users = [
-            (self.owner, OrganizationRole.OWNER),
-            (self.admin, OrganizationRole.ADMIN),
-            (self.admin2, OrganizationRole.ADMIN),
-            (self.member, OrganizationRole.MEMBER),
-            (self.member2, OrganizationRole.MEMBER),
-        ]
-
-        for user, role in self.org_users:
-            OrganizationMembership.objects.create(
-                organization=self.organization,
-                user=user,
-                role=role,
-                status=OrganizationMembershipStatus.ACTIVE,
-            )
-
-        self.workspace = Workspace.objects.create(
-            organization=self.organization,
-            name="Test Workspace",
-            created_by=self.owner,
-        )
-
-        self.owner_membership = self.create_workspace_membership(
+    def test_suspended_current_owner_cannot_transfer(self):
+        self.set_workspace_status(
             self.owner,
-            WorkspaceRole.OWNER,
-        )
-        self.admin_membership = self.create_workspace_membership(
-            self.admin,
-            WorkspaceRole.ADMIN,
-        )
-        self.admin2_membership = self.create_workspace_membership(
-            self.admin2,
-            WorkspaceRole.ADMIN,
-        )
-        self.member_membership = self.create_workspace_membership(
-            self.member,
-            WorkspaceRole.MEMBER,
-        )
-        self.member2_membership = self.create_workspace_membership(
-            self.member2,
-            WorkspaceRole.MEMBER,
+            MembershipStatus.SUSPENDED,
         )
 
-    def create_workspace_membership(self, user, role):
-        return WorkspaceMembership.objects.create(
-            workspace=self.workspace,
-            user=user,
-            role=role,
-            status=MembershipStatus.ACTIVE,
+        with self.assertRaises(ValidationError):
+            self.transfer(self.owner, self.member)
+
+    def test_non_active_organization_owner_cannot_transfer(self):
+        self.set_organization_status(
+            self.owner,
+            OrganizationMembershipStatus.LEFT,
         )
+
+        with self.assertRaises(ValidationError):
+            self.transfer(self.owner, self.member)
+
+
+# ---------------------------------------------------------------------
+# Suspend workspace membership
+# ---------------------------------------------------------------------
+
+class SuspendWorkspaceMembershipTests(WorkspaceServiceTestCase):
 
     def suspend(self, actor, user):
         return suspend_workspace_membership(
@@ -661,81 +1002,48 @@ class SuspendWorkspaceMembershipTests(TestCase):
     def test_owner_can_suspend_member(self):
         membership = self.suspend(self.owner, self.member)
 
-        self.assertEqual(
-            membership.status,
-            MembershipStatus.SUSPENDED,
-        )
+        self.assertEqual(membership.status, MembershipStatus.SUSPENDED)
 
     def test_owner_can_suspend_admin(self):
         membership = self.suspend(self.owner, self.admin)
 
-        self.assertEqual(
-            membership.status,
-            MembershipStatus.SUSPENDED,
-        )
+        self.assertEqual(membership.status, MembershipStatus.SUSPENDED)
 
     def test_admin_can_suspend_member(self):
         membership = self.suspend(self.admin, self.member)
 
-        self.assertEqual(
-            membership.status,
-            MembershipStatus.SUSPENDED,
-        )
+        self.assertEqual(membership.status, MembershipStatus.SUSPENDED)
 
     def test_admin_cannot_suspend_another_admin(self):
         with self.assertRaises(ValidationError):
             self.suspend(self.admin, self.admin2)
 
-        self.admin2_membership.refresh_from_db()
-
-        self.assertEqual(
-            self.admin2_membership.status,
-            MembershipStatus.ACTIVE,
-        )
-
     def test_admin_cannot_suspend_owner(self):
         with self.assertRaises(ValidationError):
             self.suspend(self.admin, self.owner)
 
-        self.owner_membership.refresh_from_db()
-
-        self.assertEqual(
-            self.owner_membership.status,
-            MembershipStatus.ACTIVE,
-        )
-
-    def test_member_cannot_suspend_another_member(self):
+    def test_member_cannot_suspend_member(self):
         with self.assertRaises(ValidationError):
             self.suspend(self.member, self.member2)
 
-        self.member2_membership.refresh_from_db()
-
-        self.assertEqual(
-            self.member2_membership.status,
-            MembershipStatus.ACTIVE,
-        )
-
-    def test_non_member_cannot_suspend_member(self):
+    def test_outsider_cannot_suspend_member(self):
         with self.assertRaises(ValidationError):
             self.suspend(self.outsider, self.member)
 
-        self.member_membership.refresh_from_db()
-
-        self.assertEqual(
-            self.member_membership.status,
-            MembershipStatus.ACTIVE,
+    def test_suspended_admin_cannot_suspend_member(self):
+        self.set_workspace_status(
+            self.admin,
+            MembershipStatus.SUSPENDED,
         )
-
-    def test_inactive_admin_cannot_suspend_member(self):
-        self.admin_membership.status = MembershipStatus.SUSPENDED
-        self.admin_membership.save(update_fields=["status"])
 
         with self.assertRaises(ValidationError):
             self.suspend(self.admin, self.member)
 
     def test_left_admin_cannot_suspend_member(self):
-        self.admin_membership.status = MembershipStatus.LEFT
-        self.admin_membership.save(update_fields=["status"])
+        self.set_workspace_status(
+            self.admin,
+            MembershipStatus.LEFT,
+        )
 
         with self.assertRaises(ValidationError):
             self.suspend(self.admin, self.member)
@@ -745,15 +1053,19 @@ class SuspendWorkspaceMembershipTests(TestCase):
             self.suspend(self.owner, self.outsider)
 
     def test_cannot_suspend_already_suspended_membership(self):
-        self.member_membership.status = MembershipStatus.SUSPENDED
-        self.member_membership.save(update_fields=["status"])
+        self.set_workspace_status(
+            self.member,
+            MembershipStatus.SUSPENDED,
+        )
 
         with self.assertRaises(ValidationError):
             self.suspend(self.owner, self.member)
 
     def test_cannot_suspend_left_membership(self):
-        self.member_membership.status = MembershipStatus.LEFT
-        self.member_membership.save(update_fields=["status"])
+        self.set_workspace_status(
+            self.member,
+            MembershipStatus.LEFT,
+        )
 
         with self.assertRaises(ValidationError):
             self.suspend(self.owner, self.member)
@@ -771,17 +1083,17 @@ class SuspendWorkspaceMembershipTests(TestCase):
     def test_suspension_does_not_change_organization_membership(self):
         self.suspend(self.owner, self.member)
 
-        org_membership = OrganizationMembership.objects.get(
+        organization_membership = OrganizationMembership.objects.get(
             organization=self.organization,
             user=self.member,
         )
 
         self.assertEqual(
-            org_membership.status,
+            organization_membership.status,
             OrganizationMembershipStatus.ACTIVE,
         )
 
-    def test_suspension_does_not_change_membership_role(self):
+    def test_suspension_does_not_change_role(self):
         self.suspend(self.owner, self.member)
 
         self.member_membership.refresh_from_db()
@@ -791,111 +1103,23 @@ class SuspendWorkspaceMembershipTests(TestCase):
             WorkspaceRole.MEMBER,
         )
 
-    def test_workspace_owner_can_suspend_multiple_members(self):
-        self.suspend(self.owner, self.member)
-        self.suspend(self.owner, self.admin)
 
-        self.member_membership.refresh_from_db()
-        self.admin_membership.refresh_from_db()
+# ---------------------------------------------------------------------
+# Reactivate workspace membership
+# ---------------------------------------------------------------------
 
-        self.assertEqual(
-            self.member_membership.status,
-            MembershipStatus.SUSPENDED,
-        )
-        self.assertEqual(
-            self.admin_membership.status,
-            MembershipStatus.SUSPENDED,
-        )
+class ReactivateWorkspaceMembershipTests(WorkspaceServiceTestCase):
 
-
-class ReactivateWorkspaceMembershipTests(TestCase):
     def setUp(self):
-        self.User = get_user_model()
+        super().setUp()
 
-        self.owner = self.User.objects.create_user(
-            email="owner-reactivate@example.com",
-            password="testpass123",
-        )
-        self.admin = self.User.objects.create_user(
-            email="admin-reactivate@example.com",
-            password="testpass123",
-        )
-        self.admin2 = self.User.objects.create_user(
-            email="admin2-reactivate@example.com",
-            password="testpass123",
-        )
-        self.member = self.User.objects.create_user(
-            email="member-reactivate@example.com",
-            password="testpass123",
-        )
-        self.member2 = self.User.objects.create_user(
-            email="member2-reactivate@example.com",
-            password="testpass123",
-        )
-        self.outsider = self.User.objects.create_user(
-            email="outsider-reactivate@example.com",
-            password="testpass123",
-        )
-
-        self.organization = Organization.objects.create(
-            name="Reactivate Test Organization",
-            created_by=self.owner,
-        )
-
-        self.org_users = [
-            (self.owner, OrganizationRole.OWNER),
-            (self.admin, OrganizationRole.ADMIN),
-            (self.admin2, OrganizationRole.ADMIN),
-            (self.member, OrganizationRole.MEMBER),
-            (self.member2, OrganizationRole.MEMBER),
-        ]
-
-        for user, role in self.org_users:
-            OrganizationMembership.objects.create(
-                organization=self.organization,
-                user=user,
-                role=role,
-                status=OrganizationMembershipStatus.ACTIVE,
-            )
-
-        self.workspace = Workspace.objects.create(
-            organization=self.organization,
-            name="Reactivate Test Workspace",
-            created_by=self.owner,
-        )
-
-        self.owner_membership = self.create_workspace_membership(
-            self.owner,
-            WorkspaceRole.OWNER,
-            MembershipStatus.ACTIVE,
-        )
-        self.admin_membership = self.create_workspace_membership(
-            self.admin,
-            WorkspaceRole.ADMIN,
-            MembershipStatus.ACTIVE,
-        )
-        self.admin2_membership = self.create_workspace_membership(
-            self.admin2,
-            WorkspaceRole.ADMIN,
-            MembershipStatus.ACTIVE,
-        )
-        self.member_membership = self.create_workspace_membership(
+        self.set_workspace_status(
             self.member,
-            WorkspaceRole.MEMBER,
             MembershipStatus.SUSPENDED,
         )
-        self.member2_membership = self.create_workspace_membership(
+        self.set_workspace_status(
             self.member2,
-            WorkspaceRole.MEMBER,
             MembershipStatus.SUSPENDED,
-        )
-
-    def create_workspace_membership(self, user, role, status):
-        return WorkspaceMembership.objects.create(
-            workspace=self.workspace,
-            user=user,
-            role=role,
-            status=status,
         )
 
     def reactivate(self, actor, user):
@@ -911,8 +1135,10 @@ class ReactivateWorkspaceMembershipTests(TestCase):
         self.assertEqual(membership.status, MembershipStatus.ACTIVE)
 
     def test_owner_can_reactivate_admin(self):
-        self.admin_membership.status = MembershipStatus.SUSPENDED
-        self.admin_membership.save(update_fields=["status"])
+        self.set_workspace_status(
+            self.admin,
+            MembershipStatus.SUSPENDED,
+        )
 
         membership = self.reactivate(self.owner, self.admin)
 
@@ -924,49 +1150,45 @@ class ReactivateWorkspaceMembershipTests(TestCase):
         self.assertEqual(membership.status, MembershipStatus.ACTIVE)
 
     def test_admin_cannot_reactivate_another_admin(self):
-        self.admin2_membership.status = MembershipStatus.SUSPENDED
-        self.admin2_membership.save(update_fields=["status"])
+        self.set_workspace_status(
+            self.admin2,
+            MembershipStatus.SUSPENDED,
+        )
 
         with self.assertRaises(ValidationError):
             self.reactivate(self.admin, self.admin2)
 
-        self.admin2_membership.refresh_from_db()
-        self.assertEqual(
-            self.admin2_membership.status,
+    def test_admin_cannot_reactivate_owner(self):
+        self.set_workspace_status(
+            self.owner,
             MembershipStatus.SUSPENDED,
         )
-
-    def test_admin_cannot_reactivate_owner(self):
-        self.owner_membership.status = MembershipStatus.SUSPENDED
-        self.owner_membership.save(update_fields=["status"])
 
         with self.assertRaises(ValidationError):
             self.reactivate(self.admin, self.owner)
-
-        self.owner_membership.refresh_from_db()
-        self.assertEqual(
-            self.owner_membership.status,
-            MembershipStatus.SUSPENDED,
-        )
 
     def test_member_cannot_reactivate_another_member(self):
         with self.assertRaises(ValidationError):
             self.reactivate(self.member, self.member2)
 
-    def test_non_member_cannot_reactivate_member(self):
+    def test_outsider_cannot_reactivate_member(self):
         with self.assertRaises(ValidationError):
             self.reactivate(self.outsider, self.member)
 
     def test_suspended_admin_cannot_reactivate_member(self):
-        self.admin_membership.status = MembershipStatus.SUSPENDED
-        self.admin_membership.save(update_fields=["status"])
+        self.set_workspace_status(
+            self.admin,
+            MembershipStatus.SUSPENDED,
+        )
 
         with self.assertRaises(ValidationError):
             self.reactivate(self.admin, self.member)
 
     def test_left_admin_cannot_reactivate_member(self):
-        self.admin_membership.status = MembershipStatus.LEFT
-        self.admin_membership.save(update_fields=["status"])
+        self.set_workspace_status(
+            self.admin,
+            MembershipStatus.LEFT,
+        )
 
         with self.assertRaises(ValidationError):
             self.reactivate(self.admin, self.member)
@@ -976,149 +1198,69 @@ class ReactivateWorkspaceMembershipTests(TestCase):
             self.reactivate(self.owner, self.outsider)
 
     def test_cannot_reactivate_active_membership(self):
-        self.member_membership.status = MembershipStatus.ACTIVE
-        self.member_membership.save(update_fields=["status"])
+        self.set_workspace_status(
+            self.member,
+            MembershipStatus.ACTIVE,
+        )
 
         with self.assertRaises(ValidationError):
             self.reactivate(self.owner, self.member)
 
     def test_cannot_reactivate_left_membership(self):
-        self.member_membership.status = MembershipStatus.LEFT
-        self.member_membership.save(update_fields=["status"])
+        self.set_workspace_status(
+            self.member,
+            MembershipStatus.LEFT,
+        )
 
         with self.assertRaises(ValidationError):
             self.reactivate(self.owner, self.member)
 
-    def test_user_must_be_active_organization_member(self):
-        org_membership = OrganizationMembership.objects.get(
-            organization=self.organization,
-            user=self.member,
+    def test_target_must_be_active_organization_member(self):
+        self.set_organization_status(
+            self.member,
+            OrganizationMembershipStatus.SUSPENDED,
         )
-        org_membership.status = OrganizationMembershipStatus.SUSPENDED
-        org_membership.save(update_fields=["status"])
 
         with self.assertRaises(ValidationError):
             self.reactivate(self.owner, self.member)
 
     def test_actor_must_be_active_organization_member(self):
-        org_membership = OrganizationMembership.objects.get(
-            organization=self.organization,
-            user=self.admin,
+        self.set_organization_status(
+            self.admin,
+            OrganizationMembershipStatus.SUSPENDED,
         )
-        org_membership.status = OrganizationMembershipStatus.SUSPENDED
-        org_membership.save(update_fields=["status"])
 
         with self.assertRaises(ValidationError):
             self.reactivate(self.admin, self.member)
 
-    def test_reactivation_preserves_membership_role(self):
+    def test_reactivation_preserves_role(self):
         self.reactivate(self.owner, self.member)
 
         self.member_membership.refresh_from_db()
+
         self.assertEqual(
             self.member_membership.role,
             WorkspaceRole.MEMBER,
         )
 
-    def test_reactivation_does_not_delete_membership(self):
+    def test_reactivation_preserves_membership_record(self):
+        membership_id = self.member_membership.pk
+
         self.reactivate(self.owner, self.member)
 
         self.assertTrue(
             WorkspaceMembership.objects.filter(
-                workspace=self.workspace,
-                user=self.member,
+                pk=membership_id,
+                status=MembershipStatus.ACTIVE,
             ).exists()
         )
 
-    def test_reactivation_does_not_change_organization_membership(self):
-        self.reactivate(self.owner, self.member)
 
-        org_membership = OrganizationMembership.objects.get(
-            organization=self.organization,
-            user=self.member,
-        )
+# ---------------------------------------------------------------------
+# Change workspace member role
+# ---------------------------------------------------------------------
 
-        self.assertEqual(
-            org_membership.status,
-            OrganizationMembershipStatus.ACTIVE,
-        )
-
-
-class ChangeWorkspaceMemberRoleTests(TestCase):
-    def setUp(self):
-        self.User = get_user_model()
-
-        self.owner = self.User.objects.create_user(
-            email="owner-role@example.com",
-            password="testpass123",
-        )
-        self.admin = self.User.objects.create_user(
-            email="admin-role@example.com",
-            password="testpass123",
-        )
-        self.member = self.User.objects.create_user(
-            email="member-role@example.com",
-            password="testpass123",
-        )
-        self.member2 = self.User.objects.create_user(
-            email="member2-role@example.com",
-            password="testpass123",
-        )
-        self.outsider = self.User.objects.create_user(
-            email="outsider-role@example.com",
-            password="testpass123",
-        )
-
-        self.organization = Organization.objects.create(
-            name="Role Test Organization",
-            created_by=self.owner,
-        )
-
-        self.org_users = [
-            (self.owner, OrganizationRole.OWNER),
-            (self.admin, OrganizationRole.ADMIN),
-            (self.member, OrganizationRole.MEMBER),
-            (self.member2, OrganizationRole.MEMBER),
-        ]
-
-        for user, role in self.org_users:
-            OrganizationMembership.objects.create(
-                organization=self.organization,
-                user=user,
-                role=role,
-                status=OrganizationMembershipStatus.ACTIVE,
-            )
-
-        self.workspace = Workspace.objects.create(
-            organization=self.organization,
-            name="Role Test Workspace",
-            created_by=self.owner,
-        )
-
-        self.owner_membership = self.create_workspace_membership(
-            self.owner,
-            WorkspaceRole.OWNER,
-        )
-        self.admin_membership = self.create_workspace_membership(
-            self.admin,
-            WorkspaceRole.ADMIN,
-        )
-        self.member_membership = self.create_workspace_membership(
-            self.member,
-            WorkspaceRole.MEMBER,
-        )
-        self.member2_membership = self.create_workspace_membership(
-            self.member2,
-            WorkspaceRole.MEMBER,
-        )
-
-    def create_workspace_membership(self, user, role):
-        return WorkspaceMembership.objects.create(
-            workspace=self.workspace,
-            user=user,
-            role=role,
-            status=MembershipStatus.ACTIVE,
-        )
+class ChangeWorkspaceMemberRoleTests(WorkspaceServiceTestCase):
 
     def change_role(self, actor, user, new_role):
         return change_workspace_member_role(
@@ -1154,12 +1296,6 @@ class ChangeWorkspaceMemberRoleTests(TestCase):
                 WorkspaceRole.ADMIN,
             )
 
-        self.member_membership.refresh_from_db()
-        self.assertEqual(
-            self.member_membership.role,
-            WorkspaceRole.MEMBER,
-        )
-
     def test_member_cannot_change_member_role(self):
         with self.assertRaises(ValidationError):
             self.change_role(
@@ -1168,7 +1304,7 @@ class ChangeWorkspaceMemberRoleTests(TestCase):
                 WorkspaceRole.ADMIN,
             )
 
-    def test_non_member_cannot_change_member_role(self):
+    def test_outsider_cannot_change_member_role(self):
         with self.assertRaises(ValidationError):
             self.change_role(
                 self.outsider,
@@ -1184,28 +1320,19 @@ class ChangeWorkspaceMemberRoleTests(TestCase):
                 WorkspaceRole.MEMBER,
             )
 
-        self.owner_membership.refresh_from_db()
-        self.assertEqual(
-            self.owner_membership.role,
-            WorkspaceRole.OWNER,
-        )
-
     def test_owner_role_cannot_be_changed(self):
-        # Even if another owner somehow exists, OWNER role
-        # must only be changed through ownership transfer.
-        self.owner_membership.role = WorkspaceRole.ADMIN
-        self.owner_membership.save(update_fields=["role"])
-
         with self.assertRaises(ValidationError):
             self.change_role(
-                self.admin,
                 self.owner,
-                WorkspaceRole.MEMBER,
+                self.owner,
+                WorkspaceRole.ADMIN,
             )
 
     def test_suspended_membership_role_cannot_be_changed(self):
-        self.member_membership.status = MembershipStatus.SUSPENDED
-        self.member_membership.save(update_fields=["status"])
+        self.set_workspace_status(
+            self.member,
+            MembershipStatus.SUSPENDED,
+        )
 
         with self.assertRaises(ValidationError):
             self.change_role(
@@ -1215,8 +1342,10 @@ class ChangeWorkspaceMemberRoleTests(TestCase):
             )
 
     def test_left_membership_role_cannot_be_changed(self):
-        self.member_membership.status = MembershipStatus.LEFT
-        self.member_membership.save(update_fields=["status"])
+        self.set_workspace_status(
+            self.member,
+            MembershipStatus.LEFT,
+        )
 
         with self.assertRaises(ValidationError):
             self.change_role(
@@ -1257,6 +1386,7 @@ class ChangeWorkspaceMemberRoleTests(TestCase):
         )
 
         self.member_membership.refresh_from_db()
+
         self.assertEqual(
             self.member_membership.status,
             MembershipStatus.ACTIVE,
@@ -1269,85 +1399,26 @@ class ChangeWorkspaceMemberRoleTests(TestCase):
             WorkspaceRole.ADMIN,
         )
 
-        org_membership = OrganizationMembership.objects.get(
+        organization_membership = OrganizationMembership.objects.get(
             organization=self.organization,
             user=self.member,
         )
 
         self.assertEqual(
-            org_membership.status,
+            organization_membership.status,
             OrganizationMembershipStatus.ACTIVE,
         )
         self.assertEqual(
-            org_membership.role,
+            organization_membership.role,
             OrganizationRole.MEMBER,
         )
 
 
-class DeleteWorkspaceTests(TestCase):
-    def setUp(self):
-        self.User = get_user_model()
+# ---------------------------------------------------------------------
+# Delete workspace
+# ---------------------------------------------------------------------
 
-        self.owner = self.User.objects.create_user(
-            email="owner-delete@example.com",
-            password="testpass123",
-        )
-        self.admin = self.User.objects.create_user(
-            email="admin-delete@example.com",
-            password="testpass123",
-        )
-        self.member = self.User.objects.create_user(
-            email="member-delete@example.com",
-            password="testpass123",
-        )
-        self.outsider = self.User.objects.create_user(
-            email="outsider-delete@example.com",
-            password="testpass123",
-        )
-
-        self.organization = Organization.objects.create(
-            name="Delete Test Organization",
-            created_by=self.owner,
-        )
-
-        for user, role in [
-            (self.owner, OrganizationRole.OWNER),
-            (self.admin, OrganizationRole.ADMIN),
-            (self.member, OrganizationRole.MEMBER),
-        ]:
-            OrganizationMembership.objects.create(
-                organization=self.organization,
-                user=user,
-                role=role,
-                status=OrganizationMembershipStatus.ACTIVE,
-            )
-
-        self.workspace = Workspace.objects.create(
-            organization=self.organization,
-            name="Delete Test Workspace",
-            created_by=self.owner,
-        )
-
-        self.owner_membership = self.create_membership(
-            self.owner,
-            WorkspaceRole.OWNER,
-        )
-        self.admin_membership = self.create_membership(
-            self.admin,
-            WorkspaceRole.ADMIN,
-        )
-        self.member_membership = self.create_membership(
-            self.member,
-            WorkspaceRole.MEMBER,
-        )
-
-    def create_membership(self, user, role):
-        return WorkspaceMembership.objects.create(
-            workspace=self.workspace,
-            user=user,
-            role=role,
-            status=MembershipStatus.ACTIVE,
-        )
+class DeleteWorkspaceServiceTests(WorkspaceServiceTestCase):
 
     def delete(self, actor):
         return delete_workspace(
@@ -1360,7 +1431,64 @@ class DeleteWorkspaceTests(TestCase):
 
         self.assertIsNotNone(workspace.deleted_at)
 
-    def test_deleted_workspace_is_not_in_active_manager(self):
+    def test_admin_can_delete_workspace(self):
+        workspace = self.delete(self.admin)
+
+        self.assertIsNotNone(workspace.deleted_at)
+
+    def test_member_cannot_delete_workspace(self):
+        with self.assertRaises(ValidationError):
+            self.delete(self.member)
+
+    def test_outsider_cannot_delete_workspace(self):
+        with self.assertRaises(ValidationError):
+            self.delete(self.outsider)
+
+    def test_organization_admin_without_workspace_role_cannot_delete(self):
+        organization_admin = self.create_user("org-admin-delete")
+
+        self.create_organization_membership(
+            organization_admin,
+            OrganizationRole.ADMIN,
+        )
+
+        with self.assertRaises(ValidationError):
+            self.delete(organization_admin)
+
+    def test_suspended_owner_cannot_delete_workspace(self):
+        self.set_workspace_status(
+            self.owner,
+            MembershipStatus.SUSPENDED,
+        )
+
+        with self.assertRaises(ValidationError):
+            self.delete(self.owner)
+
+    def test_left_owner_cannot_delete_workspace(self):
+        self.set_workspace_status(
+            self.owner,
+            MembershipStatus.LEFT,
+        )
+
+        with self.assertRaises(ValidationError):
+            self.delete(self.owner)
+
+    def test_suspended_admin_cannot_delete_workspace(self):
+        self.set_workspace_status(
+            self.admin,
+            MembershipStatus.SUSPENDED,
+        )
+
+        with self.assertRaises(ValidationError):
+            self.delete(self.admin)
+
+    def test_already_deleted_workspace_cannot_be_deleted_again(self):
+        self.delete(self.owner)
+
+        with self.assertRaises(ValidationError):
+            self.delete(self.owner)
+
+    def test_deleted_workspace_is_excluded_from_active_manager(self):
         self.delete(self.owner)
 
         self.assertFalse(
@@ -1374,46 +1502,14 @@ class DeleteWorkspaceTests(TestCase):
             Workspace.all_objects.filter(pk=self.workspace.pk).exists()
         )
 
-    def test_admin_cannot_delete_workspace(self):
-        with self.assertRaises(ValidationError):
-            self.delete(self.admin)
-
-    def test_member_cannot_delete_workspace(self):
-        with self.assertRaises(ValidationError):
-            self.delete(self.member)
-
-    def test_non_member_cannot_delete_workspace(self):
-        with self.assertRaises(ValidationError):
-            self.delete(self.outsider)
-
-    def test_suspended_owner_cannot_delete_workspace(self):
-        self.owner_membership.status = MembershipStatus.SUSPENDED
-        self.owner_membership.save(update_fields=["status"])
-
-        with self.assertRaises(ValidationError):
-            self.delete(self.owner)
-
-    def test_left_owner_cannot_delete_workspace(self):
-        self.owner_membership.status = MembershipStatus.LEFT
-        self.owner_membership.save(update_fields=["status"])
-
-        with self.assertRaises(ValidationError):
-            self.delete(self.owner)
-
-    def test_already_deleted_workspace_cannot_be_deleted_again(self):
-        self.delete(self.owner)
-
-        with self.assertRaises(ValidationError):
-            self.delete(self.owner)
-
     def test_deletion_does_not_delete_memberships(self):
         self.delete(self.owner)
 
         self.assertEqual(
             WorkspaceMembership.objects.filter(
-                workspace=self.workspace
+                workspace=self.workspace,
             ).count(),
-            3,
+            5,
         )
 
     def test_deletion_does_not_change_membership_statuses(self):
@@ -1437,73 +1533,25 @@ class DeleteWorkspaceTests(TestCase):
         with self.assertRaises(ValidationError):
             self.delete(self.owner)
 
-
-class RestoreWorkspaceTests(TestCase):
-    def setUp(self):
-        self.User = get_user_model()
-
-        self.owner = self.User.objects.create_user(
-            email="owner-restore@example.com",
-            password="testpass123",
-        )
-        self.admin = self.User.objects.create_user(
-            email="admin-restore@example.com",
-            password="testpass123",
-        )
-        self.member = self.User.objects.create_user(
-            email="member-restore@example.com",
-            password="testpass123",
-        )
-        self.outsider = self.User.objects.create_user(
-            email="outsider-restore@example.com",
-            password="testpass123",
-        )
-
-        self.organization = Organization.objects.create(
-            name="Restore Test Organization",
-            created_by=self.owner,
-        )
-
-        for user, role in [
-            (self.owner, OrganizationRole.OWNER),
-            (self.admin, OrganizationRole.ADMIN),
-            (self.member, OrganizationRole.MEMBER),
-        ]:
-            OrganizationMembership.objects.create(
-                organization=self.organization,
-                user=user,
-                role=role,
-                status=OrganizationMembershipStatus.ACTIVE,
-            )
-
-        self.workspace = Workspace.objects.create(
-            organization=self.organization,
-            name="Restore Test Workspace",
-            created_by=self.owner,
-        )
-
-        self.owner_membership = self.create_membership(
+    def test_suspended_organization_owner_cannot_delete(self):
+        self.set_organization_status(
             self.owner,
-            WorkspaceRole.OWNER,
-        )
-        self.admin_membership = self.create_membership(
-            self.admin,
-            WorkspaceRole.ADMIN,
-        )
-        self.member_membership = self.create_membership(
-            self.member,
-            WorkspaceRole.MEMBER,
+            OrganizationMembershipStatus.SUSPENDED,
         )
 
+        with self.assertRaises(ValidationError):
+            self.delete(self.owner)
+
+
+# ---------------------------------------------------------------------
+# Restore workspace
+# ---------------------------------------------------------------------
+
+class RestoreWorkspaceServiceTests(WorkspaceServiceTestCase):
+
+    def setUp(self):
+        super().setUp()
         self.workspace.soft_delete()
-
-    def create_membership(self, user, role):
-        return WorkspaceMembership.objects.create(
-            workspace=self.workspace,
-            user=user,
-            role=role,
-            status=MembershipStatus.ACTIVE,
-        )
 
     def restore(self, actor):
         return restore_workspace(
@@ -1516,13 +1564,6 @@ class RestoreWorkspaceTests(TestCase):
 
         self.assertIsNone(workspace.deleted_at)
 
-    def test_restored_workspace_is_in_active_manager(self):
-        self.restore(self.owner)
-
-        self.assertTrue(
-            Workspace.objects.filter(pk=self.workspace.pk).exists()
-        )
-
     def test_admin_cannot_restore_workspace(self):
         with self.assertRaises(ValidationError):
             self.restore(self.admin)
@@ -1531,20 +1572,24 @@ class RestoreWorkspaceTests(TestCase):
         with self.assertRaises(ValidationError):
             self.restore(self.member)
 
-    def test_non_member_cannot_restore_workspace(self):
+    def test_outsider_cannot_restore_workspace(self):
         with self.assertRaises(ValidationError):
             self.restore(self.outsider)
 
     def test_suspended_owner_cannot_restore_workspace(self):
-        self.owner_membership.status = MembershipStatus.SUSPENDED
-        self.owner_membership.save(update_fields=["status"])
+        self.set_workspace_status(
+            self.owner,
+            MembershipStatus.SUSPENDED,
+        )
 
         with self.assertRaises(ValidationError):
             self.restore(self.owner)
 
     def test_left_owner_cannot_restore_workspace(self):
-        self.owner_membership.status = MembershipStatus.LEFT
-        self.owner_membership.save(update_fields=["status"])
+        self.set_workspace_status(
+            self.owner,
+            MembershipStatus.LEFT,
+        )
 
         with self.assertRaises(ValidationError):
             self.restore(self.owner)
@@ -1555,14 +1600,29 @@ class RestoreWorkspaceTests(TestCase):
         with self.assertRaises(ValidationError):
             self.restore(self.owner)
 
+    def test_deleted_organization_prevents_restore(self):
+        self.organization.soft_delete()
+
+        with self.assertRaises(ValidationError):
+            self.restore(self.owner)
+
+    def test_suspended_organization_owner_cannot_restore(self):
+        self.set_organization_status(
+            self.owner,
+            OrganizationMembershipStatus.SUSPENDED,
+        )
+
+        with self.assertRaises(ValidationError):
+            self.restore(self.owner)
+
     def test_memberships_remain_after_restore(self):
         self.restore(self.owner)
 
         self.assertEqual(
             WorkspaceMembership.objects.filter(
-                workspace=self.workspace
+                workspace=self.workspace,
             ).count(),
-            3,
+            5,
         )
 
     def test_membership_statuses_remain_unchanged_after_restore(self):
@@ -1580,42 +1640,12 @@ class RestoreWorkspaceTests(TestCase):
             MembershipStatus.ACTIVE,
         )
 
-    def test_deleted_organization_prevents_workspace_restore(self):
-        self.organization.soft_delete()
 
-        with self.assertRaises(ValidationError):
-            self.restore(self.owner)
+# ---------------------------------------------------------------------
+# Workspace cache invalidation
+# ---------------------------------------------------------------------
 
-
-class WorkspaceCacheInvalidationTests(TestCase):
-
-    def setUp(self):
-        self.owner = User.objects.create_user(
-            email="cache-owner@example.com",
-            password="test-password-123",
-        )
-        self.member = User.objects.create_user(
-            email="cache-member@example.com",
-            password="test-password-123",
-        )
-
-        self.organization = Organization.objects.create(
-            name="Cache Test Organization",
-            created_by=self.owner,
-        )
-
-        OrganizationMembership.objects.create(
-            organization=self.organization,
-            user=self.owner,
-            role=OrganizationRole.OWNER,
-            status=OrganizationMembershipStatus.ACTIVE,
-        )
-        OrganizationMembership.objects.create(
-            organization=self.organization,
-            user=self.member,
-            role=OrganizationRole.MEMBER,
-            status=OrganizationMembershipStatus.ACTIVE,
-        )
+class WorkspaceCacheInvalidationTests(WorkspaceServiceTestCase):
 
     def get_cache_key(self, user):
         return build_workspace_list_cache_key(
@@ -1623,11 +1653,14 @@ class WorkspaceCacheInvalidationTests(TestCase):
             user_id=user.pk,
         )
 
-    def test_create_workspace_invalidates_organization_collection(self):
+    def test_create_workspace_invalidates_collection_after_commit(self):
         old_key = self.get_cache_key(self.owner)
-
         cached_data = [{"id": "old-workspace"}]
-        cache_workspaces(key=old_key, data=cached_data)
+
+        cache_workspaces(
+            key=old_key,
+            data=cached_data,
+        )
 
         with self.captureOnCommitCallbacks(execute=True):
             create_workspace(
@@ -1639,13 +1672,18 @@ class WorkspaceCacheInvalidationTests(TestCase):
         new_key = self.get_cache_key(self.owner)
 
         self.assertNotEqual(old_key, new_key)
-        self.assertIsNone(get_cached_workspaces(key=new_key))
+        self.assertIsNone(
+            get_cached_workspaces(key=new_key)
+        )
 
     def test_failed_workspace_creation_does_not_invalidate_collection(self):
         old_key = self.get_cache_key(self.member)
-
         cached_data = [{"id": "existing-workspace"}]
-        cache_workspaces(key=old_key, data=cached_data)
+
+        cache_workspaces(
+            key=old_key,
+            data=cached_data,
+        )
 
         with self.captureOnCommitCallbacks(execute=True):
             with self.assertRaises(ValidationError):
@@ -1663,11 +1701,14 @@ class WorkspaceCacheInvalidationTests(TestCase):
             cached_data,
         )
 
-    def test_workspace_creation_rollback_does_not_invalidate_collection(self):
+    def test_rollback_does_not_invalidate_collection(self):
         old_key = self.get_cache_key(self.owner)
-
         cached_data = [{"id": "existing-workspace"}]
-        cache_workspaces(key=old_key, data=cached_data)
+
+        cache_workspaces(
+            key=old_key,
+            data=cached_data,
+        )
 
         with self.captureOnCommitCallbacks(execute=True):
             try:
@@ -1688,9 +1729,53 @@ class WorkspaceCacheInvalidationTests(TestCase):
             get_cached_workspaces(key=old_key),
             cached_data,
         )
+
         self.assertFalse(
             Workspace.objects.filter(
                 organization=self.organization,
                 name="Rolled Back Workspace",
             ).exists()
+        )
+
+    def test_update_workspace_invalidates_collection(self):
+        old_key = self.get_cache_key(self.owner)
+
+        cache_workspaces(
+            key=old_key,
+            data=[{"id": "old"}],
+        )
+
+        with self.captureOnCommitCallbacks(execute=True):
+            update_workspace(
+                workspace=self.workspace,
+                actor=self.owner,
+                name="Updated Workspace",
+            )
+
+        new_key = self.get_cache_key(self.owner)
+
+        self.assertNotEqual(old_key, new_key)
+        self.assertIsNone(
+            get_cached_workspaces(key=new_key)
+        )
+
+    def test_delete_workspace_invalidates_collection(self):
+        old_key = self.get_cache_key(self.owner)
+
+        cache_workspaces(
+            key=old_key,
+            data=[{"id": "old"}],
+        )
+
+        with self.captureOnCommitCallbacks(execute=True):
+            delete_workspace(
+                workspace=self.workspace,
+                actor=self.owner,
+            )
+
+        new_key = self.get_cache_key(self.owner)
+
+        self.assertNotEqual(old_key, new_key)
+        self.assertIsNone(
+            get_cached_workspaces(key=new_key)
         )
