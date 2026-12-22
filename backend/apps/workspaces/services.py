@@ -3,13 +3,14 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.organizations.models import (
+    MembershipPolicy,
     MembershipStatus as OrganizationMembershipStatus,
+    Organization,
     OrganizationMembership,
     OrganizationRole,
-    Organization,
-    MembershipPolicy,
 )
 
+from .cache import invalidate_workspace_collection
 from .models import (
     MembershipStatus,
     Workspace,
@@ -18,17 +19,15 @@ from .models import (
 )
 
 
-@transaction.atomic
-def create_workspace(*, organization, name, created_by, **extra_fields):
-    """
-    Create a workspace and assign its creator as the initial owner.
+# ---------------------------------------------------------------------
+# Private helpers
+# ---------------------------------------------------------------------
 
-    The creator must be an active member of the parent organization.
-    Workspace and owner membership are created atomically.
-    """
+def _get_active_organization(organization_id):
     organization = (
-        organization.__class__.objects.select_for_update()
-        .filter(pk=organization.pk)
+        Organization.objects
+        .select_for_update()
+        .filter(pk=organization_id)
         .first()
     )
 
@@ -37,20 +36,127 @@ def create_workspace(*, organization, name, created_by, **extra_fields):
             "The parent organization does not exist or is deleted."
         )
 
-    organization_membership = (
-        OrganizationMembership.objects.select_for_update()
+    return organization
+
+
+def _get_locked_workspace(workspace, *, include_deleted=False):
+    """
+    Lock the parent organization before locking its workspace.
+
+    Returns the active organization and the requested workspace.
+    """
+    organization = _get_active_organization(workspace.organization_id)
+
+    queryset = (
+        Workspace.all_objects
+        if include_deleted
+        else Workspace.objects
+    )
+
+    locked_workspace = (
+        queryset
+        .select_for_update()
+        .filter(
+            pk=workspace.pk,
+            organization=organization,
+        )
+        .first()
+    )
+
+    if locked_workspace is None:
+        raise ValidationError(
+            "The workspace does not exist or is deleted."
+        )
+
+    return organization, locked_workspace
+
+
+def _get_organization_membership(*, organization, user):
+    return (
+        OrganizationMembership.objects
+        .select_for_update()
         .filter(
             organization=organization,
-            user=created_by,
+            user=user,
             status=OrganizationMembershipStatus.ACTIVE,
         )
         .first()
     )
 
-    if organization_membership is None:
+
+def _require_active_organization_membership(*, organization, user):
+    membership = _get_organization_membership(
+        organization=organization,
+        user=user,
+    )
+
+    if membership is None:
         raise ValidationError(
-            "The creator must be an active member of the parent organization."
+            "User must be an active member of the parent organization."
         )
+
+    return membership
+
+
+def _get_workspace_membership(*, workspace, user):
+    return (
+        WorkspaceMembership.objects
+        .select_for_update()
+        .filter(
+            workspace=workspace,
+            user=user,
+        )
+        .first()
+    )
+
+
+def _require_workspace_role(*, workspace, user, roles):
+    membership = (
+        WorkspaceMembership.objects
+        .select_for_update()
+        .filter(
+            workspace=workspace,
+            user=user,
+            status=MembershipStatus.ACTIVE,
+            role__in=roles,
+        )
+        .first()
+    )
+
+    if membership is None:
+        raise ValidationError(
+            "You do not have permission to perform this operation."
+        )
+
+    return membership
+
+
+def _invalidate_workspace_collection(*, organization):
+    """
+    Invalidate the cached Workspace collection after transaction commit.
+    """
+    invalidate_workspace_collection(
+        organization_id=organization.pk,
+    )
+
+
+# ---------------------------------------------------------------------
+# Workspace creation
+# ---------------------------------------------------------------------
+
+@transaction.atomic
+def create_workspace(*, organization, name, created_by, **extra_fields):
+    """
+    Create a workspace and assign its creator as the initial owner.
+
+    Only active organization owners and admins can create workspaces.
+    """
+    organization = _get_active_organization(organization.pk)
+
+    organization_membership = _require_active_organization_membership(
+        organization=organization,
+        user=created_by,
+    )
 
     if organization_membership.role not in (
         OrganizationRole.OWNER,
@@ -67,7 +173,6 @@ def create_workspace(*, organization, name, created_by, **extra_fields):
         **extra_fields,
     )
 
-    workspace.full_clean()
     workspace.save()
 
     WorkspaceMembership.objects.create(
@@ -77,60 +182,42 @@ def create_workspace(*, organization, name, created_by, **extra_fields):
         status=MembershipStatus.ACTIVE,
     )
 
+    _invalidate_workspace_collection(
+        organization=organization,
+    )
+
     return workspace
 
+
+# ---------------------------------------------------------------------
+# Workspace membership
+# ---------------------------------------------------------------------
 
 @transaction.atomic
 def join_workspace(*, workspace, user):
     """
     Join a public workspace as a regular member.
 
-    The user must have an active membership in the parent organization.
-    Existing LEFT memberships are reactivated instead of creating
-    duplicate membership records.
+    Existing LEFT memberships are reactivated.
     """
-    workspace = (
-        Workspace.objects.select_for_update()
-        .filter(pk=workspace.pk)
-        .first()
-    )
-
-    if workspace is None:
-        raise ValidationError(
-            "The workspace does not exist or is deleted."
-        )
-
-    organization = workspace.organization.__class__.objects.select_for_update().filter(
-        pk=workspace.organization_id,
-    ).first()
-
-    if organization is None:
-        raise ValidationError(
-            "The parent organization does not exist or is deleted."
-        )
+    organization, workspace = _get_locked_workspace(workspace)
 
     if workspace.membership_policy != MembershipPolicy.PUBLIC:
         raise ValidationError(
             "Direct membership is not allowed for this workspace."
         )
 
-    organization_membership = OrganizationMembership.objects.select_for_update().filter(
+    _require_active_organization_membership(
         organization=organization,
         user=user,
-        status=OrganizationMembershipStatus.ACTIVE,
-    ).first()
+    )
 
-    if organization_membership is None:
-        raise ValidationError(
-            "You must be an active member of the parent organization."
-        )
-
-    membership = WorkspaceMembership.objects.select_for_update().filter(
+    membership = _get_workspace_membership(
         workspace=workspace,
         user=user,
-    ).first()
+    )
 
-    if membership:
+    if membership is not None:
         if membership.status == MembershipStatus.ACTIVE:
             raise ValidationError(
                 "You are already an active member of this workspace."
@@ -146,42 +233,41 @@ def join_workspace(*, workspace, user):
         membership.joined_at = timezone.now()
 
         membership.save(
-            update_fields=["status", "role", "joined_at"],
+            update_fields=[
+                "status",
+                "role",
+                "joined_at",
+            ],
         )
 
-        return membership
+    else:
+        membership = WorkspaceMembership.objects.create(
+            workspace=workspace,
+            user=user,
+            role=WorkspaceRole.MEMBER,
+            status=MembershipStatus.ACTIVE,
+        )
 
-    return WorkspaceMembership.objects.create(
-        workspace=workspace,
-        user=user,
-        role=WorkspaceRole.MEMBER,
-        status=MembershipStatus.ACTIVE,
+    _invalidate_workspace_collection(
+        organization=organization,
     )
+
+    return membership
 
 
 @transaction.atomic
 def leave_workspace(*, workspace, user):
     """
-    Allow an active workspace member to leave.
+    Allow an active non-owner member to leave the workspace.
 
-    Workspace owners must transfer ownership before leaving.
     Membership records are retained with LEFT status.
     """
-    workspace = (
-        Workspace.objects.select_for_update()
-        .filter(pk=workspace.pk)
-        .first()
-    )
+    organization, workspace = _get_locked_workspace(workspace)
 
-    if workspace is None:
-        raise ValidationError(
-            "The workspace does not exist or is deleted."
-        )
-
-    membership = WorkspaceMembership.objects.select_for_update().filter(
+    membership = _get_workspace_membership(
         workspace=workspace,
         user=user,
-    ).first()
+    )
 
     if membership is None:
         raise ValidationError(
@@ -201,124 +287,105 @@ def leave_workspace(*, workspace, user):
     membership.status = MembershipStatus.LEFT
     membership.save(update_fields=["status"])
 
+    _invalidate_workspace_collection(
+        organization=organization,
+    )
+
     return membership
 
 
+# ---------------------------------------------------------------------
+# Ownership
+# ---------------------------------------------------------------------
+
 @transaction.atomic
 def transfer_workspace_ownership(workspace, current_owner, new_owner):
-    workspace = (
-        Workspace.objects
-        .select_for_update()
-        .filter(pk=workspace.pk)
-        .first()
-    )
-
-    if workspace is None:
-        raise ValidationError("Workspace does not exist or is deleted.")
-
-    organization = (
-        workspace.organization.__class__.objects
-        .select_for_update()
-        .filter(pk=workspace.organization_id)
-        .first()
-    )
-
-    if organization is None:
-        raise ValidationError("Parent organization does not exist or is deleted.")
+    """
+    Transfer workspace ownership to another active workspace member.
+    """
+    organization, workspace = _get_locked_workspace(workspace)
 
     if current_owner.pk == new_owner.pk:
-        raise ValidationError("Cannot transfer ownership to yourself.")
-
-    current_membership = (
-        WorkspaceMembership.objects
-        .select_for_update()
-        .filter(
-            workspace=workspace,
-            user=current_owner,
-            role=WorkspaceRole.OWNER,
-            status=MembershipStatus.ACTIVE,
-        )
-        .first()
-    )
-
-    if current_membership is None:
-        raise ValidationError("Only the active workspace owner can transfer ownership.")
-
-    organization_membership = (
-        OrganizationMembership.objects
-        .select_for_update()
-        .filter(
-            organization=organization,
-            user=new_owner,
-            status=OrganizationMembershipStatus.ACTIVE,
-        )
-        .first()
-    )
-
-    if organization_membership is None:
         raise ValidationError(
-            "New owner must be an active member of the parent organization."
+            "Cannot transfer ownership to yourself."
         )
 
-    new_membership = (
-        WorkspaceMembership.objects
-        .select_for_update()
-        .filter(
-            workspace=workspace,
-            user=new_owner,
-            status=MembershipStatus.ACTIVE,
-        )
-        .first()
+    _require_active_organization_membership(
+        organization=organization,
+        user=current_owner,
     )
 
-    if new_membership is None:
-        raise ValidationError(
-            "New owner must be an active member of the workspace."
-        )
+    _require_active_organization_membership(
+        organization=organization,
+        user=new_owner,
+    )
 
-    # ابتدا مالک قبلی را تنزل می‌دهیم تا قید unique owner نقض نشود.
+    current_membership = _require_workspace_role(
+        workspace=workspace,
+        user=current_owner,
+        roles=(WorkspaceRole.OWNER,),
+    )
+
+    new_membership = _require_workspace_role(
+        workspace=workspace,
+        user=new_owner,
+        roles=(
+            WorkspaceRole.ADMIN,
+            WorkspaceRole.MEMBER,
+        ),
+    )
+
+    # Demote the current owner before promoting the new owner
+    # to satisfy the conditional unique constraint.
     current_membership.role = WorkspaceRole.ADMIN
     current_membership.save(update_fields=["role"])
 
     new_membership.role = WorkspaceRole.OWNER
     new_membership.save(update_fields=["role"])
 
+    _invalidate_workspace_collection(
+        organization=organization,
+    )
+
     return new_membership
 
 
+# ---------------------------------------------------------------------
+# Membership administration
+# ---------------------------------------------------------------------
+
 @transaction.atomic
 def suspend_workspace_membership(*, workspace, actor, user):
-    workspace = (
-        Workspace.objects.select_for_update()
-        .filter(pk=workspace.pk)
-        .first()
+    organization, workspace = _get_locked_workspace(workspace)
+
+    _require_active_organization_membership(
+        organization=organization,
+        user=actor,
     )
 
-    if workspace is None:
-        raise ValidationError("Workspace does not exist.")
-
-    actor_membership = WorkspaceMembership.objects.select_for_update().filter(
+    actor_membership = _require_workspace_role(
         workspace=workspace,
         user=actor,
-        status=MembershipStatus.ACTIVE,
-        role__in=(WorkspaceRole.OWNER, WorkspaceRole.ADMIN),
-    ).first()
+        roles=(
+            WorkspaceRole.OWNER,
+            WorkspaceRole.ADMIN,
+        ),
+    )
 
-    if actor_membership is None:
-        raise ValidationError(
-            "Only active workspace owners and admins can suspend members."
-        )
-
-    membership = WorkspaceMembership.objects.select_for_update().filter(
+    membership = _get_workspace_membership(
         workspace=workspace,
         user=user,
-    ).first()
+    )
 
     if membership is None:
-        raise ValidationError("Workspace membership does not exist.")
+        raise ValidationError(
+            "Workspace membership does not exist."
+        )
 
     if membership.status != MembershipStatus.ACTIVE:
-        raise ValidationError("Only active memberships can be suspended.")
+        raise ValidationError(
+            "Only active memberships can be suspended."
+        )
 
     if membership.role == WorkspaceRole.OWNER:
         raise ValidationError(
@@ -336,59 +403,40 @@ def suspend_workspace_membership(*, workspace, actor, user):
     membership.status = MembershipStatus.SUSPENDED
     membership.save(update_fields=["status"])
 
+    _invalidate_workspace_collection(
+        organization=organization,
+    )
+
     return membership
 
 
 @transaction.atomic
 def reactivate_workspace_membership(*, workspace, actor, user):
-    workspace = (
-        Workspace.objects.select_for_update()
-        .filter(pk=workspace.pk)
-        .first()
-    )
+    organization, workspace = _get_locked_workspace(workspace)
 
-    if workspace is None:
-        raise ValidationError("Workspace does not exist.")
-
-    organization = (
-        Organization.objects.select_for_update()
-        .filter(pk=workspace.organization_id)
-        .first()
-    )
-
-    if organization is None:
-        raise ValidationError("Parent organization does not exist.")
-
-    actor_org_membership = OrganizationMembership.objects.select_for_update().filter(
+    _require_active_organization_membership(
         organization=organization,
         user=actor,
-        status=OrganizationMembershipStatus.ACTIVE,
-    ).first()
+    )
 
-    if actor_org_membership is None:
-        raise ValidationError(
-            "Actor must be an active member of the parent organization."
-        )
-
-    actor_membership = WorkspaceMembership.objects.select_for_update().filter(
+    actor_membership = _require_workspace_role(
         workspace=workspace,
         user=actor,
-        status=MembershipStatus.ACTIVE,
-        role__in=(WorkspaceRole.OWNER, WorkspaceRole.ADMIN),
-    ).first()
+        roles=(
+            WorkspaceRole.OWNER,
+            WorkspaceRole.ADMIN,
+        ),
+    )
 
-    if actor_membership is None:
-        raise ValidationError(
-            "Only active workspace owners and admins can reactivate members."
-        )
-
-    membership = WorkspaceMembership.objects.select_for_update().filter(
+    membership = _get_workspace_membership(
         workspace=workspace,
         user=user,
-    ).first()
+    )
 
     if membership is None:
-        raise ValidationError("Workspace membership does not exist.")
+        raise ValidationError(
+            "Workspace membership does not exist."
+        )
 
     if membership.status != MembershipStatus.SUSPENDED:
         raise ValidationError(
@@ -403,63 +451,58 @@ def reactivate_workspace_membership(*, workspace, actor, user):
             "Workspace admins can only reactivate regular members."
         )
 
-    user_org_membership = OrganizationMembership.objects.select_for_update().filter(
+    _require_active_organization_membership(
         organization=organization,
         user=user,
-        status=OrganizationMembershipStatus.ACTIVE,
-    ).first()
-
-    if user_org_membership is None:
-        raise ValidationError(
-            "User must be an active member of the parent organization."
-        )
+    )
 
     membership.status = MembershipStatus.ACTIVE
     membership.save(update_fields=["status"])
+
+    _invalidate_workspace_collection(
+        organization=organization,
+    )
 
     return membership
 
 
 @transaction.atomic
 def change_workspace_member_role(*, workspace, actor, user, new_role):
-    workspace = (
-        Workspace.objects.select_for_update()
-        .filter(pk=workspace.pk)
-        .first()
+    organization, workspace = _get_locked_workspace(workspace)
+
+    _require_active_organization_membership(
+        organization=organization,
+        user=actor,
     )
 
-    if workspace is None:
-        raise ValidationError("Workspace does not exist.")
-
-    actor_membership = WorkspaceMembership.objects.select_for_update().filter(
+    _require_workspace_role(
         workspace=workspace,
         user=actor,
-        status=MembershipStatus.ACTIVE,
-        role=WorkspaceRole.OWNER,
-    ).first()
-
-    if actor_membership is None:
-        raise ValidationError(
-            "Only the active workspace owner can change member roles."
-        )
+        roles=(WorkspaceRole.OWNER,),
+    )
 
     if actor.pk == user.pk:
         raise ValidationError(
             "Workspace owner cannot change their own role."
         )
 
-    if new_role not in (WorkspaceRole.ADMIN, WorkspaceRole.MEMBER):
+    if new_role not in (
+        WorkspaceRole.ADMIN,
+        WorkspaceRole.MEMBER,
+    ):
         raise ValidationError(
             "New role must be either ADMIN or MEMBER."
         )
 
-    membership = WorkspaceMembership.objects.select_for_update().filter(
+    membership = _get_workspace_membership(
         workspace=workspace,
         user=user,
-    ).first()
+    )
 
     if membership is None:
-        raise ValidationError("Workspace membership does not exist.")
+        raise ValidationError(
+            "Workspace membership does not exist."
+        )
 
     if membership.status != MembershipStatus.ACTIVE:
         raise ValidationError(
@@ -479,76 +522,76 @@ def change_workspace_member_role(*, workspace, actor, user, new_role):
     membership.role = new_role
     membership.save(update_fields=["role"])
 
+    _invalidate_workspace_collection(
+        organization=organization,
+    )
+
     return membership
 
 
+# ---------------------------------------------------------------------
+# Workspace deletion and restoration
+# ---------------------------------------------------------------------
+
 @transaction.atomic
 def delete_workspace(*, workspace, actor):
-    workspace = (
-        Workspace.all_objects.select_for_update()
-        .filter(pk=workspace.pk)
-        .first()
+    organization, workspace = _get_locked_workspace(
+        workspace,
+        include_deleted=True,
     )
 
-    if workspace is None:
-        raise ValidationError("Workspace does not exist.")
-
-    if workspace.deleted_at is not None:
-        raise ValidationError("Workspace is already deleted.")
-
-    actor_membership = WorkspaceMembership.objects.select_for_update().filter(
-        workspace=workspace,
-        user=actor,
-        status=MembershipStatus.ACTIVE,
-        role=WorkspaceRole.OWNER,
-    ).first()
-
-    if actor_membership is None:
+    if workspace.is_deleted:
         raise ValidationError(
-            "Only the active workspace owner can delete the workspace."
+            "Workspace is already deleted."
         )
 
-    if not Organization.objects.filter(
-        pk=workspace.organization_id
-    ).exists():
-        raise ValidationError("Parent organization does not exist or is deleted.")
+    _require_active_organization_membership(
+        organization=organization,
+        user=actor,
+    )
+
+    _require_workspace_role(
+        workspace=workspace,
+        user=actor,
+        roles=(WorkspaceRole.OWNER,),
+    )
 
     workspace.soft_delete()
+
+    _invalidate_workspace_collection(
+        organization=organization,
+    )
 
     return workspace
 
 
 @transaction.atomic
 def restore_workspace(*, workspace, actor):
-    workspace = (
-        Workspace.all_objects.select_for_update()
-        .filter(pk=workspace.pk)
-        .first()
+    organization, workspace = _get_locked_workspace(
+        workspace,
+        include_deleted=True,
     )
 
-    if workspace is None:
-        raise ValidationError("Workspace does not exist.")
-
-    if workspace.deleted_at is None:
-        raise ValidationError("Workspace is not deleted.")
-
-    actor_membership = WorkspaceMembership.objects.select_for_update().filter(
-        workspace=workspace,
-        user=actor,
-        status=MembershipStatus.ACTIVE,
-        role=WorkspaceRole.OWNER,
-    ).first()
-
-    if actor_membership is None:
+    if not workspace.is_deleted:
         raise ValidationError(
-            "Only the active workspace owner can restore the workspace."
+            "Workspace is not deleted."
         )
 
-    if not Organization.objects.filter(
-        pk=workspace.organization_id
-    ).exists():
-        raise ValidationError("Parent organization does not exist or is deleted.")
+    _require_active_organization_membership(
+        organization=organization,
+        user=actor,
+    )
+
+    _require_workspace_role(
+        workspace=workspace,
+        user=actor,
+        roles=(WorkspaceRole.OWNER,),
+    )
 
     workspace.restore()
+
+    _invalidate_workspace_collection(
+        organization=organization,
+    )
 
     return workspace

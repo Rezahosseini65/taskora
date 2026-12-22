@@ -1,7 +1,13 @@
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
+from django.db import transaction
 from django.test import TestCase
 
+from apps.workspaces.cache import (
+    build_workspace_list_cache_key,
+    cache_workspaces,
+    get_cached_workspaces,
+)
 from apps.organizations.models import (
     MembershipStatus as OrganizationMembershipStatus,
     Organization,
@@ -1579,3 +1585,112 @@ class RestoreWorkspaceTests(TestCase):
 
         with self.assertRaises(ValidationError):
             self.restore(self.owner)
+
+
+class WorkspaceCacheInvalidationTests(TestCase):
+
+    def setUp(self):
+        self.owner = User.objects.create_user(
+            email="cache-owner@example.com",
+            password="test-password-123",
+        )
+        self.member = User.objects.create_user(
+            email="cache-member@example.com",
+            password="test-password-123",
+        )
+
+        self.organization = Organization.objects.create(
+            name="Cache Test Organization",
+            created_by=self.owner,
+        )
+
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=self.owner,
+            role=OrganizationRole.OWNER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=self.member,
+            role=OrganizationRole.MEMBER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+    def get_cache_key(self, user):
+        return build_workspace_list_cache_key(
+            organization_id=self.organization.pk,
+            user_id=user.pk,
+        )
+
+    def test_create_workspace_invalidates_organization_collection(self):
+        old_key = self.get_cache_key(self.owner)
+
+        cached_data = [{"id": "old-workspace"}]
+        cache_workspaces(key=old_key, data=cached_data)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            create_workspace(
+                organization=self.organization,
+                name="New Workspace",
+                created_by=self.owner,
+            )
+
+        new_key = self.get_cache_key(self.owner)
+
+        self.assertNotEqual(old_key, new_key)
+        self.assertIsNone(get_cached_workspaces(key=new_key))
+
+    def test_failed_workspace_creation_does_not_invalidate_collection(self):
+        old_key = self.get_cache_key(self.member)
+
+        cached_data = [{"id": "existing-workspace"}]
+        cache_workspaces(key=old_key, data=cached_data)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            with self.assertRaises(ValidationError):
+                create_workspace(
+                    organization=self.organization,
+                    name="Invalid Workspace",
+                    created_by=self.member,
+                )
+
+        new_key = self.get_cache_key(self.member)
+
+        self.assertEqual(old_key, new_key)
+        self.assertEqual(
+            get_cached_workspaces(key=old_key),
+            cached_data,
+        )
+
+    def test_workspace_creation_rollback_does_not_invalidate_collection(self):
+        old_key = self.get_cache_key(self.owner)
+
+        cached_data = [{"id": "existing-workspace"}]
+        cache_workspaces(key=old_key, data=cached_data)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            try:
+                with transaction.atomic():
+                    create_workspace(
+                        organization=self.organization,
+                        name="Rolled Back Workspace",
+                        created_by=self.owner,
+                    )
+                    raise RuntimeError("Force rollback")
+            except RuntimeError:
+                pass
+
+        new_key = self.get_cache_key(self.owner)
+
+        self.assertEqual(old_key, new_key)
+        self.assertEqual(
+            get_cached_workspaces(key=old_key),
+            cached_data,
+        )
+        self.assertFalse(
+            Workspace.objects.filter(
+                organization=self.organization,
+                name="Rolled Back Workspace",
+            ).exists()
+        )
