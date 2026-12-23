@@ -1,4 +1,5 @@
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.test import TestCase
@@ -55,19 +56,24 @@ class WorkspaceServiceTestCase(TestCase):
         )
 
         self.create_organization_membership(
-            self.owner, OrganizationRole.OWNER
+            self.owner,
+            OrganizationRole.OWNER,
         )
         self.create_organization_membership(
-            self.admin, OrganizationRole.ADMIN
+            self.admin,
+            OrganizationRole.ADMIN,
         )
         self.create_organization_membership(
-            self.admin2, OrganizationRole.ADMIN
+            self.admin2,
+            OrganizationRole.ADMIN,
         )
         self.create_organization_membership(
-            self.member, OrganizationRole.MEMBER
+            self.member,
+            OrganizationRole.MEMBER,
         )
         self.create_organization_membership(
-            self.member2, OrganizationRole.MEMBER
+            self.member2,
+            OrganizationRole.MEMBER,
         )
 
         self.workspace = Workspace.objects.create(
@@ -77,19 +83,24 @@ class WorkspaceServiceTestCase(TestCase):
         )
 
         self.owner_membership = self.create_workspace_membership(
-            self.owner, WorkspaceRole.OWNER
+            self.owner,
+            WorkspaceRole.OWNER,
         )
         self.admin_membership = self.create_workspace_membership(
-            self.admin, WorkspaceRole.ADMIN
+            self.admin,
+            WorkspaceRole.ADMIN,
         )
         self.admin2_membership = self.create_workspace_membership(
-            self.admin2, WorkspaceRole.ADMIN
+            self.admin2,
+            WorkspaceRole.ADMIN,
         )
         self.member_membership = self.create_workspace_membership(
-            self.member, WorkspaceRole.MEMBER
+            self.member,
+            WorkspaceRole.MEMBER,
         )
         self.member2_membership = self.create_workspace_membership(
-            self.member2, WorkspaceRole.MEMBER
+            self.member2,
+            WorkspaceRole.MEMBER,
         )
 
     def create_user(self, username):
@@ -456,7 +467,7 @@ class UpdateWorkspaceServiceTests(WorkspaceServiceTestCase):
 
     def update(self, actor, **fields):
         return update_workspace(
-            workspace=self.workspace,
+            workspace_id=self.workspace.pk,
             actor=actor,
             **fields,
         )
@@ -582,7 +593,7 @@ class UpdateWorkspaceServiceTests(WorkspaceServiceTestCase):
 
         with self.assertRaises(ValidationError):
             update_workspace(
-                workspace=self.workspace,
+                workspace_id=self.workspace.pk,
                 actor=organization_admin,
                 name="Unauthorized",
             )
@@ -626,16 +637,16 @@ class UpdateWorkspaceServiceTests(WorkspaceServiceTestCase):
         with self.assertRaises(ValidationError):
             self.update(self.owner, name="Unauthorized")
 
-    def test_update_can_receive_workspace_with_only_primary_key(self):
+    def test_update_uses_workspace_id_to_find_workspace(self):
         workspace = update_workspace(
-            workspace=Workspace(pk=self.workspace.pk),
+            workspace_id=self.workspace.pk,
             actor=self.owner,
-            description="Updated through primary-key-only instance",
+            description="Updated through workspace ID",
         )
 
         self.assertEqual(
             workspace.description,
-            "Updated through primary-key-only instance",
+            "Updated through workspace ID",
         )
 
     def test_empty_update_data_does_not_change_workspace(self):
@@ -671,7 +682,6 @@ class UpdateWorkspaceServiceTests(WorkspaceServiceTestCase):
         )
 
         self.workspace.refresh_from_db()
-
         self.assertEqual(self.workspace.created_by, original_creator)
 
 
@@ -687,12 +697,6 @@ class JoinWorkspaceServiceTests(WorkspaceServiceTestCase):
         self.workspace.save(update_fields=["membership_policy"])
 
     def test_active_organization_member_can_join_public_workspace(self):
-        membership = join_workspace(
-            workspace=self.workspace,
-            user=self.outsider,
-        ) if False else None
-
-        # Use a user who is an organization member but not a workspace member.
         user = self.create_user("new-joiner")
         self.create_organization_membership(user)
 
@@ -1001,17 +1005,14 @@ class SuspendWorkspaceMembershipTests(WorkspaceServiceTestCase):
 
     def test_owner_can_suspend_member(self):
         membership = self.suspend(self.owner, self.member)
-
         self.assertEqual(membership.status, MembershipStatus.SUSPENDED)
 
     def test_owner_can_suspend_admin(self):
         membership = self.suspend(self.owner, self.admin)
-
         self.assertEqual(membership.status, MembershipStatus.SUSPENDED)
 
     def test_admin_can_suspend_member(self):
         membership = self.suspend(self.admin, self.member)
-
         self.assertEqual(membership.status, MembershipStatus.SUSPENDED)
 
     def test_admin_cannot_suspend_another_admin(self):
@@ -1095,7 +1096,6 @@ class SuspendWorkspaceMembershipTests(WorkspaceServiceTestCase):
 
     def test_suspension_does_not_change_role(self):
         self.suspend(self.owner, self.member)
-
         self.member_membership.refresh_from_db()
 
         self.assertEqual(
@@ -1131,7 +1131,6 @@ class ReactivateWorkspaceMembershipTests(WorkspaceServiceTestCase):
 
     def test_owner_can_reactivate_member(self):
         membership = self.reactivate(self.owner, self.member)
-
         self.assertEqual(membership.status, MembershipStatus.ACTIVE)
 
     def test_owner_can_reactivate_admin(self):
@@ -1141,12 +1140,10 @@ class ReactivateWorkspaceMembershipTests(WorkspaceServiceTestCase):
         )
 
         membership = self.reactivate(self.owner, self.admin)
-
         self.assertEqual(membership.status, MembershipStatus.ACTIVE)
 
     def test_admin_can_reactivate_member(self):
         membership = self.reactivate(self.admin, self.member)
-
         self.assertEqual(membership.status, MembershipStatus.ACTIVE)
 
     def test_admin_cannot_reactivate_another_admin(self):
@@ -1235,7 +1232,6 @@ class ReactivateWorkspaceMembershipTests(WorkspaceServiceTestCase):
 
     def test_reactivation_preserves_role(self):
         self.reactivate(self.owner, self.member)
-
         self.member_membership.refresh_from_db()
 
         self.assertEqual(
@@ -1422,18 +1418,16 @@ class DeleteWorkspaceServiceTests(WorkspaceServiceTestCase):
 
     def delete(self, actor):
         return delete_workspace(
-            workspace=self.workspace,
+            workspace_id=self.workspace.pk,
             actor=actor,
         )
 
     def test_owner_can_delete_workspace(self):
         workspace = self.delete(self.owner)
-
         self.assertIsNotNone(workspace.deleted_at)
 
     def test_admin_can_delete_workspace(self):
         workspace = self.delete(self.admin)
-
         self.assertIsNotNone(workspace.deleted_at)
 
     def test_member_cannot_delete_workspace(self):
@@ -1542,6 +1536,15 @@ class DeleteWorkspaceServiceTests(WorkspaceServiceTestCase):
         with self.assertRaises(ValidationError):
             self.delete(self.owner)
 
+    def test_delete_uses_workspace_id_to_find_workspace(self):
+        workspace = delete_workspace(
+            workspace_id=self.workspace.pk,
+            actor=self.owner,
+        )
+
+        self.assertEqual(workspace.pk, self.workspace.pk)
+        self.assertIsNotNone(workspace.deleted_at)
+
 
 # ---------------------------------------------------------------------
 # Restore workspace
@@ -1561,7 +1564,6 @@ class RestoreWorkspaceServiceTests(WorkspaceServiceTestCase):
 
     def test_owner_can_restore_workspace(self):
         workspace = self.restore(self.owner)
-
         self.assertIsNone(workspace.deleted_at)
 
     def test_admin_cannot_restore_workspace(self):
@@ -1647,6 +1649,10 @@ class RestoreWorkspaceServiceTests(WorkspaceServiceTestCase):
 
 class WorkspaceCacheInvalidationTests(WorkspaceServiceTestCase):
 
+    def setUp(self):
+        super().setUp()
+        cache.clear()
+
     def get_cache_key(self, user):
         return build_workspace_list_cache_key(
             organization_id=self.organization.pk,
@@ -1672,9 +1678,7 @@ class WorkspaceCacheInvalidationTests(WorkspaceServiceTestCase):
         new_key = self.get_cache_key(self.owner)
 
         self.assertNotEqual(old_key, new_key)
-        self.assertIsNone(
-            get_cached_workspaces(key=new_key)
-        )
+        self.assertIsNone(get_cached_workspaces(key=new_key))
 
     def test_failed_workspace_creation_does_not_invalidate_collection(self):
         old_key = self.get_cache_key(self.member)
@@ -1747,7 +1751,7 @@ class WorkspaceCacheInvalidationTests(WorkspaceServiceTestCase):
 
         with self.captureOnCommitCallbacks(execute=True):
             update_workspace(
-                workspace=self.workspace,
+                workspace_id=self.workspace.pk,
                 actor=self.owner,
                 name="Updated Workspace",
             )
@@ -1755,9 +1759,7 @@ class WorkspaceCacheInvalidationTests(WorkspaceServiceTestCase):
         new_key = self.get_cache_key(self.owner)
 
         self.assertNotEqual(old_key, new_key)
-        self.assertIsNone(
-            get_cached_workspaces(key=new_key)
-        )
+        self.assertIsNone(get_cached_workspaces(key=new_key))
 
     def test_delete_workspace_invalidates_collection(self):
         old_key = self.get_cache_key(self.owner)
@@ -1769,13 +1771,11 @@ class WorkspaceCacheInvalidationTests(WorkspaceServiceTestCase):
 
         with self.captureOnCommitCallbacks(execute=True):
             delete_workspace(
-                workspace=self.workspace,
+                workspace_id=self.workspace.pk,
                 actor=self.owner,
             )
 
         new_key = self.get_cache_key(self.owner)
 
         self.assertNotEqual(old_key, new_key)
-        self.assertIsNone(
-            get_cached_workspaces(key=new_key)
-        )
+        self.assertIsNone(get_cached_workspaces(key=new_key))

@@ -19,10 +19,14 @@ from .cache import (
 from .serializers import (
     WorkspaceReadSerializer,
     WorkspaceCreateSerializer,
+    WorkspaceUpdateSerializer,
 )
 from .services import (
     get_workspaces_for_read,
     create_workspace,
+    update_workspace,
+    delete_workspace,
+    get_workspace_detail,
 )
 
 
@@ -126,4 +130,131 @@ class WorkspaceListCreateView(APIView):
         return Response(
             WorkspaceReadSerializer(workspace).data,
             status=status.HTTP_201_CREATED,
+        )
+
+
+class WorkspaceDetailView(APIView):
+    authentication_classes = [CookieJWTAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        operation_id="workspace_retrieve",
+        summary="Retrieve workspace details",
+        description=(
+            "Returns workspace details. "
+            "The actor must be an active member of the parent organization. "
+            "Workspace membership is not required."
+        ),
+        responses={
+            200: WorkspaceReadSerializer,
+            400: OpenApiResponse(
+                description="Invalid workspace or insufficient permissions."
+            ),
+            401: OpenApiResponse(
+                description="Authentication required."
+            ),
+            404: OpenApiResponse(
+                description="Workspace not found."
+            ),
+        },
+        tags=["Workspaces"],
+    )
+    def get(self, request, workspace_id):
+        try:
+            workspace = get_workspace_detail(
+                workspace_id=workspace_id,
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        return Response(
+            WorkspaceReadSerializer(workspace).data,
+            status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        operation_id="workspace_update",
+        summary="Update workspace",
+        description=(
+            "Updates workspace fields. "
+            "Only active workspace owners and admins can update it. "
+            "The actor must also be an active member of the parent organization."
+        ),
+        request=WorkspaceUpdateSerializer,
+        responses={
+            200: WorkspaceReadSerializer,
+            400: OpenApiResponse(
+                description="Invalid data or insufficient permissions."
+            ),
+            401: OpenApiResponse(
+                description="Authentication required."
+            ),
+            404: OpenApiResponse(
+                description="Workspace not found."
+            ),
+        },
+        tags=["Workspaces"],
+    )
+    def patch(self, request, workspace_id):
+        serializer = WorkspaceUpdateSerializer(
+            data=request.data,
+        )
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            workspace = update_workspace(
+                workspace_id=workspace_id,
+                actor=request.user,
+                **serializer.validated_data,
+            )
+        except DjangoValidationError as exc:
+            if hasattr(exc, "message_dict"):
+                raise ValidationError(exc.message_dict) from exc
+
+            raise ValidationError(exc.messages) from exc
+
+        return Response(
+            WorkspaceReadSerializer(workspace).data,
+            status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        operation_id="workspace_delete",
+        summary="Delete workspace",
+        description=(
+            "Soft deletes a workspace. "
+            "Only active workspace owners and admins can delete it. "
+            "The actor must also be an active member of the parent organization."
+        ),
+        responses={
+            204: OpenApiResponse(
+                description="Workspace successfully deleted."
+            ),
+            400: OpenApiResponse(
+                description="Invalid workspace or insufficient permissions."
+            ),
+            401: OpenApiResponse(
+                description="Authentication required."
+            ),
+            404: OpenApiResponse(
+                description="Workspace not found."
+            ),
+        },
+        tags=["Workspaces"],
+    )
+    def delete(self, request, workspace_id):
+        try:
+            delete_workspace(
+                workspace_id=workspace_id,
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
+            if hasattr(exc, "message_dict"):
+                raise ValidationError(exc.message_dict) from exc
+
+            raise ValidationError(exc.messages) from exc
+
+        return Response(
+            status=status.HTTP_204_NO_CONTENT,
         )

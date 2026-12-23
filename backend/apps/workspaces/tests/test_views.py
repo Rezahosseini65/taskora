@@ -346,3 +346,570 @@ class WorkspaceListCreateViewTests(APITestCase):
         )
 
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+
+class WorkspaceDetailViewTests(APITestCase):
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = User.objects.create_user(
+            email="detail-owner@example.com",
+            password="test-password-123",
+        )
+        cls.admin = User.objects.create_user(
+            email="detail-admin@example.com",
+            password="test-password-123",
+        )
+        cls.member = User.objects.create_user(
+            email="detail-member@example.com",
+            password="test-password-123",
+        )
+        cls.organization_admin_only = User.objects.create_user(
+            email="detail-org-admin@example.com",
+            password="test-password-123",
+        )
+        cls.outsider = User.objects.create_user(
+            email="detail-outsider@example.com",
+            password="test-password-123",
+        )
+
+        cls.organization = Organization.objects.create(
+            name="Detail Organization",
+            created_by=cls.owner,
+        )
+
+        organization_members = [
+            (cls.owner, OrganizationRole.OWNER),
+            (cls.admin, OrganizationRole.ADMIN),
+            (cls.member, OrganizationRole.MEMBER),
+            (
+                cls.organization_admin_only,
+                OrganizationRole.ADMIN,
+            ),
+        ]
+
+        for user, role in organization_members:
+            OrganizationMembership.objects.create(
+                organization=cls.organization,
+                user=user,
+                role=role,
+                status=OrganizationMembershipStatus.ACTIVE,
+            )
+
+        cls.workspace = Workspace.objects.create(
+            organization=cls.organization,
+            name="Detail Workspace",
+            created_by=cls.owner,
+        )
+
+        workspace_members = [
+            (cls.owner, WorkspaceRole.OWNER),
+            (cls.admin, WorkspaceRole.ADMIN),
+            (cls.member, WorkspaceRole.MEMBER),
+        ]
+
+        for user, role in workspace_members:
+            WorkspaceMembership.objects.create(
+                workspace=cls.workspace,
+                user=user,
+                role=role,
+                status=WorkspaceMembershipStatus.ACTIVE,
+            )
+
+    def setUp(self):
+        cache.clear()
+        self.client = APIClient()
+        self.url = reverse(
+            "workspaces:workspace-detail",
+            kwargs={"workspace_id": self.workspace.pk},
+        )
+
+    # ------------------------------------------------------------------
+    # GET
+    # ------------------------------------------------------------------
+
+    def test_active_organization_member_can_retrieve_workspace(self):
+        self.client.force_authenticate(user=self.member)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            str(response.data["id"]),
+            str(self.workspace.pk),
+        )
+        self.assertEqual(response.data["name"], self.workspace.name)
+
+    def test_workspace_membership_is_not_required_for_retrieval(self):
+        user = User.objects.create_user(
+            email="detail-non-workspace-member@example.com",
+            password="test-password-123",
+        )
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=user,
+            role=OrganizationRole.MEMBER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        self.client.force_authenticate(user=user)
+
+        self.assertFalse(
+            WorkspaceMembership.objects.filter(
+                workspace=self.workspace,
+                user=user,
+            ).exists()
+        )
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_non_organization_member_cannot_retrieve_workspace(self):
+        self.client.force_authenticate(user=self.outsider)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_organization_member_cannot_retrieve_workspace(self):
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.member,
+        ).update(status=OrganizationMembershipStatus.SUSPENDED)
+
+        self.client.force_authenticate(user=self.member)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_left_organization_member_cannot_retrieve_workspace(self):
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.member,
+        ).update(status=OrganizationMembershipStatus.LEFT)
+
+        self.client.force_authenticate(user=self.member)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_workspace_cannot_be_retrieved(self):
+        self.workspace.soft_delete()
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_organization_prevents_workspace_retrieval(self):
+        self.organization.soft_delete()
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_nonexistent_workspace_returns_bad_request(self):
+        self.client.force_authenticate(user=self.owner)
+
+        url = reverse(
+            "workspaces:workspace-detail",
+            kwargs={
+                "workspace_id": "00000000-0000-0000-0000-000000000000",
+            },
+        )
+
+        response = self.client.get(url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_unauthenticated_user_cannot_retrieve_workspace(self):
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # ------------------------------------------------------------------
+    # PATCH
+    # ------------------------------------------------------------------
+
+    def test_workspace_owner_can_update_workspace(self):
+        self.client.force_authenticate(user=self.owner)
+
+        payload = {
+            "name": "Updated Workspace",
+            "slug": "updated-workspace",
+            "description": "Updated description",
+            "settings": {
+                "theme": "dark",
+                "notifications": True,
+            },
+        }
+
+        response = self.client.patch(
+            self.url,
+            payload,
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.workspace.refresh_from_db()
+
+        self.assertEqual(self.workspace.name, "Updated Workspace")
+        self.assertEqual(self.workspace.slug, "updated-workspace")
+        self.assertEqual(
+            self.workspace.description,
+            "Updated description",
+        )
+        self.assertEqual(
+            self.workspace.settings,
+            {
+                "theme": "dark",
+                "notifications": True,
+            },
+        )
+
+    def test_workspace_admin_can_update_workspace(self):
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.patch(
+            self.url,
+            {"name": "Admin Updated Workspace"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.workspace.refresh_from_db()
+
+        self.assertEqual(
+            self.workspace.name,
+            "Admin Updated Workspace",
+        )
+
+    def test_regular_workspace_member_cannot_update_workspace(self):
+        self.client.force_authenticate(user=self.member)
+
+        response = self.client.patch(
+            self.url,
+            {"name": "Unauthorized Update"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.workspace.refresh_from_db()
+        self.assertEqual(self.workspace.name, "Detail Workspace")
+
+    def test_organization_admin_without_workspace_admin_role_cannot_update(self):
+        self.client.force_authenticate(
+            user=self.organization_admin_only,
+        )
+
+        response = self.client.patch(
+            self.url,
+            {"name": "Unauthorized Organization Admin Update"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.workspace.refresh_from_db()
+        self.assertEqual(self.workspace.name, "Detail Workspace")
+
+    def test_non_organization_member_cannot_update_workspace(self):
+        self.client.force_authenticate(user=self.outsider)
+
+        response = self.client.patch(
+            self.url,
+            {"name": "Outsider Update"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_organization_member_cannot_update_workspace(self):
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.owner,
+        ).update(status=OrganizationMembershipStatus.SUSPENDED)
+
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.url,
+            {"name": "Suspended Owner Update"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_organization_prevents_workspace_update(self):
+        self.organization.soft_delete()
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.url,
+            {"name": "Deleted Organization Update"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_workspace_cannot_be_updated(self):
+        self.workspace.soft_delete()
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.url,
+            {"name": "Deleted Workspace Update"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_empty_update_payload_is_rejected(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.url,
+            {},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_blank_workspace_name_is_rejected(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.url,
+            {"name": "   "},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_update_does_not_change_workspace_creator(self):
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.patch(
+            self.url,
+            {"name": "Creator Preservation Test"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.workspace.refresh_from_db()
+        self.assertEqual(self.workspace.created_by, self.owner)
+
+    def test_unauthenticated_user_cannot_update_workspace(self):
+        response = self.client.patch(
+            self.url,
+            {"name": "Unauthorized Update"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # ------------------------------------------------------------------
+    # DELETE
+    # ------------------------------------------------------------------
+
+    def test_workspace_owner_can_delete_workspace(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_204_NO_CONTENT,
+        )
+
+        self.assertFalse(
+            Workspace.objects.filter(pk=self.workspace.pk).exists()
+        )
+        self.assertTrue(
+            Workspace.all_objects.filter(
+                pk=self.workspace.pk,
+                deleted_at__isnull=False,
+            ).exists()
+        )
+
+    def test_workspace_admin_can_delete_workspace(self):
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_204_NO_CONTENT,
+        )
+
+        self.assertTrue(
+            Workspace.all_objects.filter(
+                pk=self.workspace.pk,
+                deleted_at__isnull=False,
+            ).exists()
+        )
+
+    def test_regular_workspace_member_cannot_delete_workspace(self):
+        self.client.force_authenticate(user=self.member)
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.assertTrue(
+            Workspace.objects.filter(pk=self.workspace.pk).exists()
+        )
+
+    def test_organization_admin_without_workspace_admin_role_cannot_delete(self):
+        self.client.force_authenticate(
+            user=self.organization_admin_only,
+        )
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.assertTrue(
+            Workspace.objects.filter(pk=self.workspace.pk).exists()
+        )
+
+    def test_non_organization_member_cannot_delete_workspace(self):
+        self.client.force_authenticate(user=self.outsider)
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_organization_owner_cannot_delete_workspace(self):
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.owner,
+        ).update(status=OrganizationMembershipStatus.SUSPENDED)
+
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_organization_prevents_workspace_deletion(self):
+        self.organization.soft_delete()
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_workspace_cannot_be_deleted_again(self):
+        self.workspace.soft_delete()
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_delete_preserves_workspace_memberships(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_204_NO_CONTENT,
+        )
+
+        self.assertTrue(
+            WorkspaceMembership.objects.filter(
+                workspace=self.workspace,
+                user=self.owner,
+            ).exists()
+        )
+        self.assertTrue(
+            WorkspaceMembership.objects.filter(
+                workspace=self.workspace,
+                user=self.admin,
+            ).exists()
+        )
+
+    def test_unauthenticated_user_cannot_delete_workspace(self):
+        response = self.client.delete(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+

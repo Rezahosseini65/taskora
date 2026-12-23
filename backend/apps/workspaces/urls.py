@@ -1,6 +1,9 @@
 from django.urls import path
 
-from .views import WorkspaceListCreateView
+from .views import (
+    WorkspaceListCreateView,
+    WorkspaceDetailView,
+)
 
 
 app_name = "workspaces"
@@ -10,5 +13,10 @@ urlpatterns = [
         "organizations/<uuid:organization_id>/",
         WorkspaceListCreateView.as_view(),
         name="workspace-list-create",
+    ),
+    path(
+        "<uuid:workspace_id>/",
+        WorkspaceDetailView.as_view(),
+        name="workspace-detail",
     ),
 ]
