@@ -1,6 +1,7 @@
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
+from django.contrib.auth import get_user_model
 
 from apps.organizations.models import (
     MembershipPolicy,
@@ -17,6 +18,9 @@ from .models import (
     WorkspaceMembership,
     WorkspaceRole,
 )
+
+
+User = get_user_model()
 
 
 # ---------------------------------------------------------------------
@@ -380,6 +384,77 @@ def update_workspace(*, workspace_id, actor, **validated_data):
 # ---------------------------------------------------------------------
 # Workspace membership
 # ---------------------------------------------------------------------
+
+
+@transaction.atomic
+def add_workspace_member(*, workspace, actor, user_id):
+    """
+    Add a user to a workspace as a regular member.
+
+    Only active workspace owners and admins can add members.
+    Existing LEFT and SUSPENDED memberships are reactivated.
+    """
+    organization, workspace = _get_locked_workspace(workspace)
+
+    user = User.objects.filter(pk=user_id).first()
+
+    if user is None:
+        raise ValidationError("The user does not exist.")
+    
+    _require_active_organization_membership(
+        organization=organization,
+        user=actor,
+    )
+
+    _require_workspace_role(
+        workspace=workspace,
+        user=actor,
+        roles=[
+            WorkspaceRole.OWNER,
+            WorkspaceRole.ADMIN,
+        ],
+    )
+
+    _require_active_organization_membership(
+        organization=organization,
+        user=user,
+    )
+
+    membership = _get_workspace_membership(
+        workspace=workspace,
+        user=user,
+    )
+
+    if membership is not None:
+        if membership.status == MembershipStatus.ACTIVE:
+            raise ValidationError(
+                "User is already an active member of this workspace."
+            )
+
+        membership.status = MembershipStatus.ACTIVE
+        membership.role = WorkspaceRole.MEMBER
+        membership.joined_at = timezone.now()
+
+        membership.save(
+            update_fields=[
+                "status",
+                "role",
+                "joined_at",
+            ],
+        )
+    else:
+        membership = WorkspaceMembership.objects.create(
+            workspace=workspace,
+            user=user,
+            role=WorkspaceRole.MEMBER,
+            status=MembershipStatus.ACTIVE,
+        )
+
+    _invalidate_workspace_collection(
+        organization=organization,
+    )
+
+    return membership
 
 
 @transaction.atomic

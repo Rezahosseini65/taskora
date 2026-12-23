@@ -8,8 +8,18 @@ from rest_framework.test import APITestCase
 
 from apps.organizations.models import MembershipPolicy
 from apps.organizations.services import create_organization
+from apps.organizations.models import (
+    MembershipPolicy,
+    OrganizationMembership,
+    MembershipStatus as OrganizationMembershipStatus,
+    OrganizationRole,
+)
 from apps.users.models import User
-from apps.workspaces.models import WorkspaceRole
+from apps.workspaces.models import (
+    WorkspaceRole,
+    WorkspaceMembership,
+    MembershipStatus as WorkspaceMembershipStatus,
+)
 from apps.workspaces.services import create_workspace
 
 
@@ -168,4 +178,88 @@ class WorkspaceMembersViewPerformanceTests(APITestCase):
         self._assert_query_counts_are_equal(
             query_counts,
             "GET Workspace Members",
+        )
+
+    def _create_organization_member(self, email):
+        user = User.objects.create_user(
+            email=email,
+            password="TestPassword123!",
+        )
+
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=user,
+            role=OrganizationRole.MEMBER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        return user
+
+    def _measure_add_member_request(self, user):
+        with CaptureQueriesContext(connection) as queries:
+            started_at = perf_counter()
+
+            response = self.client.post(
+                self._members_url(),
+                {"user_id": str(user.pk)},
+                format="json",
+            )
+
+            elapsed = perf_counter() - started_at
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_201_CREATED,
+            getattr(response, "data", None),
+        )
+
+        return response, queries, elapsed
+
+    def test_add_member_query_count_does_not_grow_with_member_count(self):
+        query_counts = {}
+
+        # First measurement: exactly 1 active workspace member.
+        target_user = self._create_organization_member(
+            "POST-perf-target-1@example.com",
+        )
+
+        _, queries, elapsed = self._measure_add_member_request(
+            target_user,
+        )
+
+        query_counts[1] = len(queries)
+
+        self._print_queries(
+            "POST with 1 existing member",
+            queries,
+            elapsed,
+        )
+
+        # Create 19 additional active workspace members.
+        self._create_members(
+            count=19,
+            prefix="POST",
+        )
+
+        # The next target belongs to the organization,
+        # but not to the workspace yet.
+        target_user = self._create_organization_member(
+            "POST-perf-target-20@example.com",
+        )
+
+        _, queries, elapsed = self._measure_add_member_request(
+            target_user,
+        )
+
+        query_counts[20] = len(queries)
+
+        self._print_queries(
+            "POST with 20 existing members",
+            queries,
+            elapsed,
+        )
+
+        self._assert_query_counts_are_equal(
+            query_counts,
+            "POST Add Workspace Member",
         )

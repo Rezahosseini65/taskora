@@ -21,6 +21,7 @@ from .serializers import (
     WorkspaceCreateSerializer,
     WorkspaceUpdateSerializer,
     WorkspaceMembershipReadSerializer,
+    WorkspaceMemberAddSerializer,
 )
 from .services import (
     get_workspaces_for_read,
@@ -29,6 +30,7 @@ from .services import (
     delete_workspace,
     get_workspace_detail,
     get_workspace_members_for_read,
+    add_workspace_member,
 )
 
 
@@ -301,4 +303,45 @@ class WorkspaceMembersView(APIView):
                 many=True,
             ).data,
             status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        operation_id="workspace_member_add",
+        summary="Add a workspace member",
+        description=(
+            "Adds an active organization member to the workspace. "
+            "Only active workspace owners and admins can add members. "
+            "The new membership role is always MEMBER. "
+            "Existing LEFT or SUSPENDED memberships are reactivated."
+        ),
+        request=WorkspaceMemberAddSerializer,
+        responses={
+            201: WorkspaceMembershipReadSerializer,
+            400: OpenApiResponse(
+                description="Invalid user or insufficient permissions."
+            ),
+            401: OpenApiResponse(
+                description="Authentication required."
+            ),
+        },
+        tags=["Workspaces"],
+    )
+    def post(self, request, workspace_id):
+        serializer = WorkspaceMemberAddSerializer(
+            data=request.data,
+        )
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            membership = add_workspace_member(
+                workspace=workspace_id,
+                actor=request.user,
+                user_id=serializer.validated_data["user_id"],
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        return Response(
+            WorkspaceMembershipReadSerializer(membership).data,
+            status=status.HTTP_201_CREATED,
         )

@@ -98,6 +98,10 @@ class WorkspaceUpdateSerializer(serializers.Serializer):
         return attrs
 
 
+class WorkspaceMemberAddSerializer(serializers.Serializer):
+    user_id = serializers.UUIDField()
+
+
 class WorkspaceMembershipReadSerializer(serializers.ModelSerializer):
     class Meta:
         model = WorkspaceMembership
@@ -133,4 +137,5 @@ __all__ = [
     "WorkspaceMembershipReadSerializer",
     "WorkspaceMemberRoleUpdateSerializer",
     "WorkspaceOwnershipTransferSerializer",
+    "WorkspaceMemberAddSerializer",
 ]

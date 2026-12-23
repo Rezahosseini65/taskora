@@ -914,6 +914,7 @@ class WorkspaceDetailViewTests(APITestCase):
         )
 
 
+
 class WorkspaceMembersViewTests(APITestCase):
 
     @classmethod
@@ -976,6 +977,10 @@ class WorkspaceMembersViewTests(APITestCase):
             "workspaces:workspace-members",
             kwargs={"workspace_id": self.workspace.pk},
         )
+
+    # ------------------------------------------------------------------
+    # GET
+    # ------------------------------------------------------------------
 
     def test_active_workspace_member_can_list_members(self):
         self.client.force_authenticate(user=self.member)
@@ -1196,6 +1201,281 @@ class WorkspaceMembersViewTests(APITestCase):
 
     def test_unauthenticated_user_cannot_list_members(self):
         response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # ------------------------------------------------------------------
+    # POST
+    # ------------------------------------------------------------------
+
+    def create_target_user(self, email):
+        return User.objects.create_user(
+            email=email,
+            password="test-password-123",
+        )
+
+    def add_member(self, actor, user_id):
+        self.client.force_authenticate(user=actor)
+
+        return self.client.post(
+            self.url,
+            {"user_id": str(user_id)},
+            format="json",
+        )
+
+    def create_organization_member(self, user):
+        return OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=user,
+            role=OrganizationRole.MEMBER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+    def test_owner_can_add_organization_member(self):
+        target = self.create_target_user("post-owner-target@example.com")
+        self.create_organization_member(target)
+
+        response = self.add_member(self.owner, target.pk)
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(str(response.data["user"]), str(target.pk))
+        self.assertEqual(str(response.data["workspace"]), str(self.workspace.pk))
+        self.assertEqual(response.data["role"], WorkspaceRole.MEMBER)
+        self.assertEqual(response.data["status"], OrganizationMembershipStatus.ACTIVE)
+
+        self.assertTrue(
+            WorkspaceMembership.objects.filter(
+                workspace=self.workspace,
+                user=target,
+                role=WorkspaceRole.MEMBER,
+                status=WorkspaceMembershipStatus.ACTIVE,
+            ).exists()
+        )
+
+    def test_admin_can_add_organization_member(self):
+        target = self.create_target_user("post-admin-target@example.com")
+        self.create_organization_member(target)
+
+        response = self.add_member(self.admin, target.pk)
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(str(response.data["user"]), str(target.pk))
+
+    def test_member_cannot_add_workspace_member(self):
+        target = self.create_target_user("post-member-target@example.com")
+        self.create_organization_member(target)
+
+        response = self.add_member(self.member, target.pk)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.assertFalse(
+            WorkspaceMembership.objects.filter(
+                workspace=self.workspace,
+                user=target,
+            ).exists()
+        )
+
+    def test_outsider_cannot_add_workspace_member(self):
+        target = self.create_target_user("post-outsider-target@example.com")
+        self.create_organization_member(target)
+
+        response = self.add_member(self.outsider, target.pk)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_target_must_be_active_organization_member(self):
+        target = self.create_target_user("post-no-org-target@example.com")
+
+        response = self.add_member(self.owner, target.pk)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.assertFalse(
+            WorkspaceMembership.objects.filter(
+                workspace=self.workspace,
+                user=target,
+            ).exists()
+        )
+
+    def test_suspended_organization_member_cannot_be_added(self):
+        target = self.create_target_user("post-suspended-org@example.com")
+
+        membership = self.create_organization_member(target)
+        membership.status = OrganizationMembershipStatus.SUSPENDED
+        membership.save(update_fields=["status"])
+
+        response = self.add_member(self.owner, target.pk)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_left_organization_member_cannot_be_added(self):
+        target = self.create_target_user("post-left-org@example.com")
+
+        membership = self.create_organization_member(target)
+        membership.status = OrganizationMembershipStatus.LEFT
+        membership.save(update_fields=["status"])
+
+        response = self.add_member(self.owner, target.pk)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_existing_active_membership_cannot_be_added_again(self):
+        response = self.add_member(self.owner, self.member.pk)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.assertEqual(
+            WorkspaceMembership.objects.filter(
+                workspace=self.workspace,
+                user=self.member,
+            ).count(),
+            1,
+        )
+
+    def test_left_membership_is_reactivated(self):
+        target = self.create_target_user("post-left-target@example.com")
+        self.create_organization_member(target)
+
+        old_membership = WorkspaceMembership.objects.create(
+            workspace=self.workspace,
+            user=target,
+            role=WorkspaceRole.ADMIN,
+            status=WorkspaceMembershipStatus.LEFT,
+        )
+        old_id = old_membership.pk
+
+        response = self.add_member(self.owner, target.pk)
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(str(response.data["id"]), str(old_id))
+        self.assertEqual(response.data["role"], WorkspaceRole.MEMBER)
+        self.assertEqual(response.data["status"], WorkspaceMembershipStatus.ACTIVE)
+
+        old_membership.refresh_from_db()
+
+        self.assertEqual(old_membership.status, WorkspaceMembershipStatus.ACTIVE)
+        self.assertEqual(old_membership.role, WorkspaceRole.MEMBER)
+
+    def test_suspended_membership_is_reactivated(self):
+        target = self.create_target_user("post-suspended-target@example.com")
+        self.create_organization_member(target)
+
+        old_membership = WorkspaceMembership.objects.create(
+            workspace=self.workspace,
+            user=target,
+            role=WorkspaceRole.ADMIN,
+            status=WorkspaceMembershipStatus.SUSPENDED,
+        )
+        old_id = old_membership.pk
+
+        response = self.add_member(self.owner, target.pk)
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(str(response.data["id"]), str(old_id))
+        self.assertEqual(response.data["role"], WorkspaceRole.MEMBER)
+        self.assertEqual(response.data["status"], WorkspaceMembershipStatus.ACTIVE)
+
+        old_membership.refresh_from_db()
+
+        self.assertEqual(old_membership.status, WorkspaceMembershipStatus.ACTIVE)
+        self.assertEqual(old_membership.role, WorkspaceRole.MEMBER)
+
+    def test_invalid_user_id_returns_bad_request(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.post(
+            self.url,
+            {"user_id": "not-a-uuid"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_missing_user_id_returns_bad_request(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.post(
+            self.url,
+            {},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_nonexistent_user_returns_bad_request(self):
+        response = self.add_member(
+            self.owner,
+            "00000000-0000-0000-0000-000000000000",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_workspace_cannot_add_member(self):
+        target = self.create_target_user("post-deleted-ws@example.com")
+        self.create_organization_member(target)
+
+        self.workspace.soft_delete()
+
+        response = self.add_member(self.owner, target.pk)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_organization_cannot_add_member(self):
+        target = self.create_target_user("post-deleted-org@example.com")
+        self.create_organization_member(target)
+
+        self.organization.soft_delete()
+
+        response = self.add_member(self.owner, target.pk)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_unauthenticated_user_cannot_add_member(self):
+        target = self.create_target_user("post-unauth-target@example.com")
+        self.create_organization_member(target)
+
+        response = self.client.post(
+            self.url,
+            {"user_id": str(target.pk)},
+            format="json",
+        )
 
         self.assertEqual(
             response.status_code,

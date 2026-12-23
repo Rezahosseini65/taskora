@@ -35,6 +35,7 @@ from apps.workspaces.services import (
     transfer_workspace_ownership,
     update_workspace,
     get_workspace_members_for_read,
+    add_workspace_member,
 )
 
 User = get_user_model()
@@ -1917,3 +1918,239 @@ class GetWorkspaceMembersForReadTests(WorkspaceServiceTestCase):
 
         self.assertEqual(result.count(), 1)
         self.assertEqual(result.get().user, self.owner)
+
+
+# ---------------------------------------------------------------------
+# Add workspace member
+# ---------------------------------------------------------------------
+
+class AddWorkspaceMemberServiceTests(WorkspaceServiceTestCase):
+
+    def add_member(self, actor, user_id):
+        return add_workspace_member(
+            workspace=self.workspace,
+            actor=actor,
+            user_id=user_id,
+        )
+
+    def test_owner_can_add_new_member(self):
+        user = self.create_user("new-member")
+        self.create_organization_membership(user)
+
+        membership = self.add_member(self.owner, user.pk)
+
+        self.assertEqual(membership.user, user)
+        self.assertEqual(membership.role, WorkspaceRole.MEMBER)
+        self.assertEqual(membership.status, MembershipStatus.ACTIVE)
+
+    def test_admin_can_add_new_member(self):
+        user = self.create_user("admin-added-member")
+        self.create_organization_membership(user)
+
+        membership = self.add_member(self.admin, user.pk)
+
+        self.assertEqual(membership.user, user)
+        self.assertEqual(membership.role, WorkspaceRole.MEMBER)
+        self.assertEqual(membership.status, MembershipStatus.ACTIVE)
+
+    def test_private_workspace_allows_admin_to_add_member(self):
+        self.workspace.membership_policy = "private"
+        self.workspace.save(update_fields=["membership_policy"])
+
+        user = self.create_user("private-member")
+        self.create_organization_membership(user)
+
+        membership = self.add_member(self.admin, user.pk)
+
+        self.assertEqual(membership.status, MembershipStatus.ACTIVE)
+
+    def test_member_cannot_add_member(self):
+        user = self.create_user("member-added")
+        self.create_organization_membership(user)
+
+        with self.assertRaises(ValidationError):
+            self.add_member(self.member, user.pk)
+
+        self.assertFalse(
+            WorkspaceMembership.objects.filter(
+                workspace=self.workspace,
+                user=user,
+            ).exists()
+        )
+
+    def test_outsider_cannot_add_member(self):
+        user = self.create_user("outsider-added")
+        self.create_organization_membership(user)
+
+        with self.assertRaises(ValidationError):
+            self.add_member(self.outsider, user.pk)
+
+    def test_organization_admin_without_workspace_role_cannot_add_member(self):
+        organization_admin = self.create_user("organization-admin-only")
+        self.create_organization_membership(
+            organization_admin,
+            OrganizationRole.ADMIN,
+        )
+
+        user = self.create_user("new-member")
+        self.create_organization_membership(user)
+
+        with self.assertRaises(ValidationError):
+            self.add_member(organization_admin, user.pk)
+
+    def test_suspended_workspace_admin_cannot_add_member(self):
+        self.set_workspace_status(
+            self.admin,
+            MembershipStatus.SUSPENDED,
+        )
+
+        user = self.create_user("new-member")
+        self.create_organization_membership(user)
+
+        with self.assertRaises(ValidationError):
+            self.add_member(self.admin, user.pk)
+
+    def test_left_workspace_admin_cannot_add_member(self):
+        self.set_workspace_status(
+            self.admin,
+            MembershipStatus.LEFT,
+        )
+
+        user = self.create_user("new-member")
+        self.create_organization_membership(user)
+
+        with self.assertRaises(ValidationError):
+            self.add_member(self.admin, user.pk)
+
+    def test_suspended_organization_actor_cannot_add_member(self):
+        self.set_organization_status(
+            self.admin,
+            OrganizationMembershipStatus.SUSPENDED,
+        )
+
+        user = self.create_user("new-member")
+        self.create_organization_membership(user)
+
+        with self.assertRaises(ValidationError):
+            self.add_member(self.admin, user.pk)
+
+    def test_target_must_be_organization_member(self):
+        user = self.create_user("non-organization-member")
+
+        with self.assertRaises(ValidationError):
+            self.add_member(self.owner, user.pk)
+
+    def test_suspended_organization_member_cannot_be_added(self):
+        user = self.create_user("suspended-organization-member")
+        self.create_organization_membership(
+            user,
+            status=OrganizationMembershipStatus.SUSPENDED,
+        )
+
+        with self.assertRaises(ValidationError):
+            self.add_member(self.owner, user.pk)
+
+    def test_left_organization_member_cannot_be_added(self):
+        user = self.create_user("left-organization-member")
+        self.create_organization_membership(
+            user,
+            status=OrganizationMembershipStatus.LEFT,
+        )
+
+        with self.assertRaises(ValidationError):
+            self.add_member(self.owner, user.pk)
+
+    def test_existing_active_membership_is_rejected(self):
+        with self.assertRaises(ValidationError):
+            self.add_member(self.owner, self.member.pk)
+
+    def test_left_membership_is_reactivated(self):
+        self.set_workspace_status(
+            self.member,
+            MembershipStatus.LEFT,
+        )
+
+        membership = self.add_member(self.owner, self.member.pk)
+
+        self.assertEqual(membership.status, MembershipStatus.ACTIVE)
+        self.assertEqual(membership.role, WorkspaceRole.MEMBER)
+
+    def test_suspended_membership_is_reactivated(self):
+        self.set_workspace_status(
+            self.member,
+            MembershipStatus.SUSPENDED,
+        )
+
+        membership = self.add_member(self.owner, self.member.pk)
+
+        self.assertEqual(membership.status, MembershipStatus.ACTIVE)
+        self.assertEqual(membership.role, WorkspaceRole.MEMBER)
+
+    def test_reactivation_preserves_membership_record(self):
+        membership_id = self.member_membership.pk
+
+        self.set_workspace_status(
+            self.member,
+            MembershipStatus.SUSPENDED,
+        )
+
+        membership = self.add_member(self.owner, self.member.pk)
+
+        self.assertEqual(membership.pk, membership_id)
+
+    def test_reactivation_resets_previous_role_to_member(self):
+        self.member_membership.role = WorkspaceRole.ADMIN
+        self.member_membership.status = MembershipStatus.SUSPENDED
+        self.member_membership.save(
+            update_fields=["role", "status"],
+        )
+
+        membership = self.add_member(self.owner, self.member.pk)
+
+        self.assertEqual(membership.role, WorkspaceRole.MEMBER)
+        self.assertEqual(membership.status, MembershipStatus.ACTIVE)
+
+    def test_new_membership_is_created_with_member_role(self):
+        user = self.create_user("new-member")
+        self.create_organization_membership(user)
+
+        membership = self.add_member(self.admin, user.pk)
+
+        self.assertEqual(membership.role, WorkspaceRole.MEMBER)
+
+    def test_nonexistent_user_cannot_be_added(self):
+        with self.assertRaises(ValidationError):
+            self.add_member(
+                self.owner,
+                "00000000-0000-0000-0000-000000000000",
+            )
+
+    def test_deleted_workspace_cannot_add_member(self):
+        user = self.create_user("new-member")
+        self.create_organization_membership(user)
+
+        self.workspace.soft_delete()
+
+        with self.assertRaises(ValidationError):
+            self.add_member(self.owner, user.pk)
+
+    def test_deleted_organization_cannot_add_member(self):
+        user = self.create_user("new-member")
+        self.create_organization_membership(user)
+
+        self.organization.soft_delete()
+
+        with self.assertRaises(ValidationError):
+            self.add_member(self.owner, user.pk)
+
+    def test_actor_must_have_active_organization_membership(self):
+        self.set_organization_status(
+            self.owner,
+            OrganizationMembershipStatus.LEFT,
+        )
+
+        user = self.create_user("new-member")
+        self.create_organization_membership(user)
+
+        with self.assertRaises(ValidationError):
+            self.add_member(self.owner, user.pk)
