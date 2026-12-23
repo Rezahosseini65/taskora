@@ -20,6 +20,7 @@ from .serializers import (
     WorkspaceReadSerializer,
     WorkspaceCreateSerializer,
     WorkspaceUpdateSerializer,
+    WorkspaceMembershipReadSerializer,
 )
 from .services import (
     get_workspaces_for_read,
@@ -27,6 +28,7 @@ from .services import (
     update_workspace,
     delete_workspace,
     get_workspace_detail,
+    get_workspace_members_for_read,
 )
 
 
@@ -257,4 +259,46 @@ class WorkspaceDetailView(APIView):
 
         return Response(
             status=status.HTTP_204_NO_CONTENT,
+        )
+
+
+class WorkspaceMembersView(APIView):
+    authentication_classes = [CookieJWTAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        operation_id="workspace_members_list",
+        summary="List workspace members",
+        description=(
+            "Returns active members of a workspace. "
+            "The actor must be an active member of both "
+            "the parent organization and the workspace. "
+            "Suspended and left workspace memberships are excluded."
+        ),
+        responses={
+            200: WorkspaceMembershipReadSerializer(many=True),
+            400: OpenApiResponse(
+                description="Invalid workspace or insufficient permissions."
+            ),
+            401: OpenApiResponse(
+                description="Authentication required."
+            ),
+        },
+        tags=["Workspaces"],
+    )
+    def get(self, request, workspace_id):
+        try:
+            memberships = get_workspace_members_for_read(
+                workspace_id=workspace_id,
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        return Response(
+            WorkspaceMembershipReadSerializer(
+                memberships,
+                many=True,
+            ).data,
+            status=status.HTTP_200_OK,
         )

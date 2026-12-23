@@ -232,6 +232,56 @@ def get_workspace_detail(*, workspace_id, actor):
     return workspace
 
 
+def get_workspace_members_for_read(*, workspace_id, actor):
+    workspace = (
+        Workspace.objects
+        .select_related("organization")
+        .filter(pk=workspace_id)
+        .first()
+    )
+
+    if workspace is None:
+        raise ValidationError(
+            "The workspace does not exist or is deleted."
+        )
+
+    if workspace.organization.deleted_at is not None:
+        raise ValidationError(
+            "The organization does not exist or is deleted."
+        )
+
+    is_active_organization_member = OrganizationMembership.objects.filter(
+        organization=workspace.organization,
+        user=actor,
+        status=OrganizationMembershipStatus.ACTIVE,
+    ).exists()
+
+    if not is_active_organization_member:
+        raise ValidationError(
+            "User must be an active member of the organization."
+        )
+
+    is_active_workspace_member = WorkspaceMembership.objects.filter(
+        workspace=workspace,
+        user=actor,
+        status=MembershipStatus.ACTIVE,
+    ).exists()
+
+    if not is_active_workspace_member:
+        raise ValidationError(
+            "User must be an active member of the workspace."
+        )
+
+    return (
+        WorkspaceMembership.objects
+        .filter(
+            workspace=workspace,
+            status=MembershipStatus.ACTIVE,
+        )
+        .select_related("user")
+        .order_by("joined_at")
+    )
+
 # ---------------------------------------------------------------------
 # Workspace creation
 # ---------------------------------------------------------------------

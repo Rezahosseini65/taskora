@@ -34,6 +34,7 @@ from apps.workspaces.services import (
     suspend_workspace_membership,
     transfer_workspace_ownership,
     update_workspace,
+    get_workspace_members_for_read,
 )
 
 User = get_user_model()
@@ -1779,3 +1780,140 @@ class WorkspaceCacheInvalidationTests(WorkspaceServiceTestCase):
 
         self.assertNotEqual(old_key, new_key)
         self.assertIsNone(get_cached_workspaces(key=new_key))
+
+
+# ---------------------------------------------------------------------
+# Workspace members read
+# ---------------------------------------------------------------------
+
+
+class GetWorkspaceMembersForReadTests(WorkspaceServiceTestCase):
+
+    def get_members(self, actor):
+        return get_workspace_members_for_read(
+            workspace_id=self.workspace.pk,
+            actor=actor,
+        )
+
+    def test_active_workspace_member_can_read_members(self):
+        result = self.get_members(self.member)
+
+        self.assertEqual(result.count(), 5)
+
+        user_ids = set(result.values_list("user_id", flat=True))
+
+        self.assertSetEqual(
+            user_ids,
+            {
+                self.owner.pk,
+                self.admin.pk,
+                self.admin2.pk,
+                self.member.pk,
+                self.member2.pk,
+            },
+        )
+
+    def test_only_active_workspace_members_are_returned(self):
+        suspended_user = self.create_user("suspended-user")
+        left_user = self.create_user("left-user")
+
+        self.create_organization_membership(suspended_user)
+        self.create_organization_membership(left_user)
+
+        self.create_workspace_membership(
+            suspended_user,
+            status=MembershipStatus.SUSPENDED,
+        )
+        self.create_workspace_membership(
+            left_user,
+            status=MembershipStatus.LEFT,
+        )
+
+        result = self.get_members(self.member)
+
+        user_ids = set(result.values_list("user_id", flat=True))
+
+        self.assertNotIn(suspended_user.pk, user_ids)
+        self.assertNotIn(left_user.pk, user_ids)
+
+    def test_nonexistent_workspace_cannot_return_members(self):
+        with self.assertRaises(ValidationError):
+            get_workspace_members_for_read(
+                workspace_id="00000000-0000-0000-0000-000000000000",
+                actor=self.owner,
+            )
+
+    def test_deleted_workspace_cannot_return_members(self):
+        self.workspace.soft_delete()
+
+        with self.assertRaises(ValidationError):
+            self.get_members(self.owner)
+
+    def test_deleted_organization_prevents_reading_members(self):
+        self.organization.soft_delete()
+
+        with self.assertRaises(ValidationError):
+            self.get_members(self.owner)
+
+    def test_non_organization_member_cannot_read_members(self):
+        with self.assertRaises(ValidationError):
+            self.get_members(self.outsider)
+
+    def test_suspended_organization_member_cannot_read_members(self):
+        self.set_organization_status(
+            self.member,
+            OrganizationMembershipStatus.SUSPENDED,
+        )
+
+        with self.assertRaises(ValidationError):
+            self.get_members(self.member)
+
+    def test_left_organization_member_cannot_read_members(self):
+        self.set_organization_status(
+            self.member,
+            OrganizationMembershipStatus.LEFT,
+        )
+
+        with self.assertRaises(ValidationError):
+            self.get_members(self.member)
+
+    def test_non_workspace_member_cannot_read_members(self):
+        organization_only_user = self.create_user("organization-only")
+
+        self.create_organization_membership(
+            organization_only_user,
+            OrganizationRole.MEMBER,
+        )
+
+        with self.assertRaises(ValidationError):
+            self.get_members(organization_only_user)
+
+    def test_suspended_workspace_member_cannot_read_members(self):
+        self.set_workspace_status(
+            self.member,
+            MembershipStatus.SUSPENDED,
+        )
+
+        with self.assertRaises(ValidationError):
+            self.get_members(self.member)
+
+    def test_left_workspace_member_cannot_read_members(self):
+        self.set_workspace_status(
+            self.member,
+            MembershipStatus.LEFT,
+        )
+
+        with self.assertRaises(ValidationError):
+            self.get_members(self.member)
+
+    def test_only_requesting_active_member_is_returned(self):
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+        ).exclude(
+            user=self.owner,
+        ).update(status=MembershipStatus.SUSPENDED)
+
+        result = self.get_members(self.owner)
+
+        self.assertEqual(result.count(), 1)
+        self.assertEqual(result.get().user, self.owner)
