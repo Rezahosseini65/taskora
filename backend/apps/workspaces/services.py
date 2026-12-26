@@ -286,6 +286,7 @@ def get_workspace_members_for_read(*, workspace_id, actor):
         .order_by("joined_at")
     )
 
+
 # ---------------------------------------------------------------------
 # Workspace creation
 # ---------------------------------------------------------------------
@@ -396,11 +397,6 @@ def add_workspace_member(*, workspace, actor, user_id):
     """
     organization, workspace = _get_locked_workspace(workspace)
 
-    user = User.objects.filter(pk=user_id).first()
-
-    if user is None:
-        raise ValidationError("The user does not exist.")
-    
     _require_active_organization_membership(
         organization=organization,
         user=actor,
@@ -415,10 +411,25 @@ def add_workspace_member(*, workspace, actor, user_id):
         ],
     )
 
-    _require_active_organization_membership(
-        organization=organization,
-        user=user,
+    organization_membership = (
+        OrganizationMembership.objects
+        .select_for_update()
+        .select_related("user")
+        .filter(
+            organization=organization,
+            user_id=user_id,
+            status=OrganizationMembershipStatus.ACTIVE,
+            user__deleted_at__isnull=True,
+        )
+        .first()
     )
+
+    if organization_membership is None:
+        raise ValidationError(
+            "User must be an active member of the parent organization."
+        )
+
+    user = organization_membership.user
 
     membership = _get_workspace_membership(
         workspace=workspace,
@@ -732,7 +743,22 @@ def reactivate_workspace_membership(*, workspace, actor, user):
 
 
 @transaction.atomic
-def change_workspace_member_role(*, workspace, actor, user, new_role):
+def change_workspace_member_role(
+    *,
+    workspace,
+    actor,
+    new_role,
+    user=None,
+    user_id=None,
+):
+    if user is not None and user_id is not None:
+        raise TypeError("Pass either user or user_id, not both.")
+
+    if user is None and user_id is None:
+        raise TypeError("Either user or user_id must be provided.")
+
+    target_user_id = user.pk if user is not None else user_id
+
     organization, workspace = _get_locked_workspace(workspace)
 
     _require_active_organization_membership(
@@ -746,7 +772,7 @@ def change_workspace_member_role(*, workspace, actor, user, new_role):
         roles=(WorkspaceRole.OWNER,),
     )
 
-    if actor.pk == user.pk:
+    if actor.pk == target_user_id:
         raise ValidationError(
             "Workspace owner cannot change their own role."
         )
@@ -759,12 +785,21 @@ def change_workspace_member_role(*, workspace, actor, user, new_role):
             "New role must be either ADMIN or MEMBER."
         )
 
-    membership = _get_workspace_membership(
-        workspace=workspace,
-        user=user,
+    membership = (
+        WorkspaceMembership.objects
+        .select_for_update()
+        .select_related("user")
+        .filter(
+            workspace=workspace,
+            user_id=target_user_id,
+        )
+        .first()
     )
 
     if membership is None:
+        if not User.objects.filter(pk=target_user_id).exists():
+            raise User.DoesNotExist
+
         raise ValidationError(
             "Workspace membership does not exist."
         )
@@ -787,9 +822,7 @@ def change_workspace_member_role(*, workspace, actor, user, new_role):
     membership.role = new_role
     membership.save(update_fields=["role"])
 
-    _invalidate_workspace_collection(
-        organization=organization,
-    )
+    _invalidate_workspace_collection(organization=organization)
 
     return membership
 
@@ -797,6 +830,7 @@ def change_workspace_member_role(*, workspace, actor, user, new_role):
 # ---------------------------------------------------------------------
 # Workspace deletion and restoration
 # ---------------------------------------------------------------------
+
 
 @transaction.atomic
 def delete_workspace(*, workspace_id, actor):

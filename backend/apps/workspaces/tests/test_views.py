@@ -914,7 +914,6 @@ class WorkspaceDetailViewTests(APITestCase):
         )
 
 
-
 class WorkspaceMembersViewTests(APITestCase):
 
     @classmethod
@@ -1474,6 +1473,413 @@ class WorkspaceMembersViewTests(APITestCase):
         response = self.client.post(
             self.url,
             {"user_id": str(target.pk)},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+
+class WorkspaceMemberRoleUpdateViewTests(APITestCase):
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = User.objects.create_user(
+            email="role-owner@example.com",
+            password="test-password-123",
+        )
+        cls.admin = User.objects.create_user(
+            email="role-admin@example.com",
+            password="test-password-123",
+        )
+        cls.member = User.objects.create_user(
+            email="role-member@example.com",
+            password="test-password-123",
+        )
+        cls.organization_admin_only = User.objects.create_user(
+            email="role-org-admin@example.com",
+            password="test-password-123",
+        )
+        cls.outsider = User.objects.create_user(
+            email="role-outsider@example.com",
+            password="test-password-123",
+        )
+
+        cls.organization = Organization.objects.create(
+            name="Role Organization",
+            created_by=cls.owner,
+        )
+
+        for user, role in [
+            (cls.owner, OrganizationRole.OWNER),
+            (cls.admin, OrganizationRole.ADMIN),
+            (cls.member, OrganizationRole.MEMBER),
+            (cls.organization_admin_only, OrganizationRole.ADMIN),
+        ]:
+            OrganizationMembership.objects.create(
+                organization=cls.organization,
+                user=user,
+                role=role,
+                status=OrganizationMembershipStatus.ACTIVE,
+            )
+
+        cls.workspace = Workspace.objects.create(
+            organization=cls.organization,
+            name="Role Workspace",
+            created_by=cls.owner,
+        )
+
+        for user, role in [
+            (cls.owner, WorkspaceRole.OWNER),
+            (cls.admin, WorkspaceRole.ADMIN),
+            (cls.member, WorkspaceRole.MEMBER),
+        ]:
+            WorkspaceMembership.objects.create(
+                workspace=cls.workspace,
+                user=user,
+                role=role,
+                status=WorkspaceMembershipStatus.ACTIVE,
+            )
+
+    def setUp(self):
+        self.client = APIClient()
+
+    def get_url(self, user_id):
+        return reverse(
+            "workspaces:workspace-member-role-update",
+            kwargs={
+                "workspace_id": self.workspace.pk,
+                "user_id": user_id,
+            },
+        )
+
+    def update_role(self, actor, target, role):
+        self.client.force_authenticate(user=actor)
+
+        return self.client.patch(
+            self.get_url(target.pk),
+            {"role": role},
+            format="json",
+        )
+
+    # ------------------------------------------------------------------
+    # Successful role updates
+    # ------------------------------------------------------------------
+
+    def test_owner_can_promote_member_to_admin(self):
+        response = self.update_role(
+            self.owner,
+            self.member,
+            WorkspaceRole.ADMIN,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["role"], WorkspaceRole.ADMIN)
+        self.assertEqual(response.data["status"], WorkspaceMembershipStatus.ACTIVE)
+        self.assertEqual(str(response.data["user"]), str(self.member.pk))
+
+        membership = WorkspaceMembership.objects.get(
+            workspace=self.workspace,
+            user=self.member,
+        )
+        self.assertEqual(membership.role, WorkspaceRole.ADMIN)
+
+    def test_owner_can_demote_admin_to_member(self):
+        response = self.update_role(
+            self.owner,
+            self.admin,
+            WorkspaceRole.MEMBER,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["role"], WorkspaceRole.MEMBER)
+
+        membership = WorkspaceMembership.objects.get(
+            workspace=self.workspace,
+            user=self.admin,
+        )
+        self.assertEqual(membership.role, WorkspaceRole.MEMBER)
+
+    # ------------------------------------------------------------------
+    # Permission checks
+    # ------------------------------------------------------------------
+
+    def test_workspace_admin_cannot_change_member_role(self):
+        response = self.update_role(
+            self.admin,
+            self.member,
+            WorkspaceRole.ADMIN,
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.member_membership = WorkspaceMembership.objects.get(
+            workspace=self.workspace,
+            user=self.member,
+        )
+        self.assertEqual(
+            self.member_membership.role,
+            WorkspaceRole.MEMBER,
+        )
+
+    def test_workspace_member_cannot_change_member_role(self):
+        response = self.update_role(
+            self.member,
+            self.admin,
+            WorkspaceRole.MEMBER,
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_organization_admin_without_workspace_membership_cannot_change_role(self):
+        response = self.update_role(
+            self.organization_admin_only,
+            self.member,
+            WorkspaceRole.ADMIN,
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_outsider_cannot_change_member_role(self):
+        response = self.update_role(
+            self.outsider,
+            self.member,
+            WorkspaceRole.ADMIN,
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_organization_owner_cannot_change_role(self):
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.owner,
+        ).update(status=OrganizationMembershipStatus.SUSPENDED)
+
+        response = self.update_role(
+            self.owner,
+            self.member,
+            WorkspaceRole.ADMIN,
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    # ------------------------------------------------------------------
+    # Target membership validation
+    # ------------------------------------------------------------------
+
+    def test_owner_cannot_change_own_role(self):
+        response = self.update_role(
+            self.owner,
+            self.owner,
+            WorkspaceRole.MEMBER,
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        membership = WorkspaceMembership.objects.get(
+            workspace=self.workspace,
+            user=self.owner,
+        )
+        self.assertEqual(membership.role, WorkspaceRole.OWNER)
+
+    def test_workspace_owner_membership_cannot_be_changed(self):
+        response = self.update_role(
+            self.owner,
+            self.owner,
+            WorkspaceRole.ADMIN,
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_nonexistent_workspace_membership_cannot_be_changed(self):
+        target = User.objects.create_user(
+            email="role-no-membership@example.com",
+            password="test-password-123",
+        )
+
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=target,
+            role=OrganizationRole.MEMBER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        response = self.update_role(
+            self.owner,
+            target,
+            WorkspaceRole.ADMIN,
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_membership_role_cannot_be_changed(self):
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=self.member,
+        ).update(status=WorkspaceMembershipStatus.SUSPENDED)
+
+        response = self.update_role(
+            self.owner,
+            self.member,
+            WorkspaceRole.ADMIN,
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_left_membership_role_cannot_be_changed(self):
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=self.member,
+        ).update(status=WorkspaceMembershipStatus.LEFT)
+
+        response = self.update_role(
+            self.owner,
+            self.member,
+            WorkspaceRole.ADMIN,
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    # ------------------------------------------------------------------
+    # Input validation
+    # ------------------------------------------------------------------
+
+    def test_invalid_role_is_rejected(self):
+        response = self.update_role(
+            self.owner,
+            self.member,
+            "INVALID",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_owner_role_cannot_be_assigned(self):
+        response = self.update_role(
+            self.owner,
+            self.member,
+            WorkspaceRole.OWNER,
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_same_role_is_rejected(self):
+        response = self.update_role(
+            self.owner,
+            self.member,
+            WorkspaceRole.MEMBER,
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_missing_role_is_rejected(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.patch(
+            self.get_url(self.member.pk),
+            {},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    # ------------------------------------------------------------------
+    # Workspace and organization validation
+    # ------------------------------------------------------------------
+
+    def test_deleted_workspace_cannot_update_member_role(self):
+        self.workspace.soft_delete()
+
+        response = self.update_role(
+            self.owner,
+            self.member,
+            WorkspaceRole.ADMIN,
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_organization_cannot_update_member_role(self):
+        self.organization.soft_delete()
+
+        response = self.update_role(
+            self.owner,
+            self.member,
+            WorkspaceRole.ADMIN,
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_nonexistent_user_returns_not_found(self):
+        self.client.force_authenticate(user=self.owner)
+
+        url = self.get_url(
+            "00000000-0000-0000-0000-000000000000",
+        )
+
+        response = self.client.patch(
+            url,
+            {"role": WorkspaceRole.ADMIN},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+    def test_unauthenticated_user_cannot_update_member_role(self):
+        response = self.client.patch(
+            self.get_url(self.member.pk),
+            {"role": WorkspaceRole.ADMIN},
             format="json",
         )
 

@@ -1,4 +1,5 @@
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.contrib.auth import get_user_model
 
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
@@ -22,6 +23,7 @@ from .serializers import (
     WorkspaceUpdateSerializer,
     WorkspaceMembershipReadSerializer,
     WorkspaceMemberAddSerializer,
+    WorkspaceMemberRoleUpdateSerializer,
 )
 from .services import (
     get_workspaces_for_read,
@@ -31,7 +33,11 @@ from .services import (
     get_workspace_detail,
     get_workspace_members_for_read,
     add_workspace_member,
+    change_workspace_member_role,
 )
+
+
+User = get_user_model()
 
 
 class WorkspaceListCreateView(APIView):
@@ -344,4 +350,58 @@ class WorkspaceMembersView(APIView):
         return Response(
             WorkspaceMembershipReadSerializer(membership).data,
             status=status.HTTP_201_CREATED,
+        )
+
+
+class WorkspaceMemberRoleUpdateView(APIView):
+    authentication_classes = [CookieJWTAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        operation_id="workspace_member_role_update",
+        summary="Update workspace member role",
+        description=(
+            "Updates an active workspace member's role. "
+            "Only the active workspace owner can perform this action. "
+            "Workspace ownership must be transferred separately."
+        ),
+        request=WorkspaceMemberRoleUpdateSerializer,
+        responses={
+            200: WorkspaceMembershipReadSerializer,
+            400: OpenApiResponse(
+                description="Invalid role or insufficient permissions."
+            ),
+            401: OpenApiResponse(
+                description="Authentication required."
+            ),
+            404: OpenApiResponse(
+                description="User not found."
+            ),
+        },
+        tags=["Workspaces"],
+    )
+    def patch(self, request, workspace_id, user_id):
+        serializer = WorkspaceMemberRoleUpdateSerializer(
+            data=request.data,
+        )
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            membership = change_workspace_member_role(
+                workspace=workspace_id,
+                actor=request.user,
+                user_id=user_id,
+                new_role=serializer.validated_data["role"],
+            )
+        except User.DoesNotExist:
+            return Response(
+                {"detail": "User not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        return Response(
+            WorkspaceMembershipReadSerializer(membership).data,
+            status=status.HTTP_200_OK,
         )
