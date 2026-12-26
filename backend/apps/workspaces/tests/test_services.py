@@ -1411,6 +1411,25 @@ class ChangeWorkspaceMemberRoleTests(WorkspaceServiceTestCase):
             OrganizationRole.MEMBER,
         )
 
+    def test_role_can_be_changed_using_user_id(self):
+        membership = change_workspace_member_role(
+            workspace=self.workspace,
+            actor=self.owner,
+            user_id=self.member.pk,
+            new_role=WorkspaceRole.ADMIN,
+        )
+
+        self.assertEqual(membership.role, WorkspaceRole.ADMIN)
+
+    def test_nonexistent_user_id_raises_does_not_exist(self):
+        with self.assertRaises(User.DoesNotExist):
+            change_workspace_member_role(
+                workspace=self.workspace,
+                actor=self.owner,
+                user_id="00000000-0000-0000-0000-000000000000",
+                new_role=WorkspaceRole.ADMIN,
+            )
+
 
 # ---------------------------------------------------------------------
 # Delete workspace
@@ -2151,6 +2170,14 @@ class AddWorkspaceMemberServiceTests(WorkspaceServiceTestCase):
 
         user = self.create_user("new-member")
         self.create_organization_membership(user)
+
+        with self.assertRaises(ValidationError):
+            self.add_member(self.owner, user.pk)
+
+    def test_deleted_user_cannot_be_added(self):
+        user = self.create_user("deleted-user")
+        self.create_organization_membership(user)
+        user.soft_delete()
 
         with self.assertRaises(ValidationError):
             self.add_member(self.owner, user.pk)

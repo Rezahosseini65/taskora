@@ -648,6 +648,11 @@ def suspend_workspace_membership(*, workspace, actor, user):
         ),
     )
 
+    if actor.pk == user.pk:
+        raise ValidationError(
+            "You cannot suspend your own workspace membership."
+        )
+
     membership = _get_workspace_membership(
         workspace=workspace,
         user=user,
@@ -703,6 +708,11 @@ def reactivate_workspace_membership(*, workspace, actor, user):
             WorkspaceRole.ADMIN,
         ),
     )
+
+    if actor.pk == user.pk:
+        raise ValidationError(
+            "You cannot reactivate your own workspace membership."
+        )
 
     membership = _get_workspace_membership(
         workspace=workspace,

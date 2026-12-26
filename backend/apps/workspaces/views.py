@@ -34,6 +34,8 @@ from .services import (
     get_workspace_members_for_read,
     add_workspace_member,
     change_workspace_member_role,
+    suspend_workspace_membership,
+    reactivate_workspace_membership,
 )
 
 
@@ -397,6 +399,88 @@ class WorkspaceMemberRoleUpdateView(APIView):
             return Response(
                 {"detail": "User not found."},
                 status=status.HTTP_404_NOT_FOUND,
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        return Response(
+            WorkspaceMembershipReadSerializer(membership).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class WorkspaceMemberSuspendView(APIView):
+    authentication_classes = [CookieJWTAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        operation_id="workspace_member_suspend",
+        summary="Suspend workspace member",
+        description=(
+            "Suspends an active workspace membership. "
+            "Workspace owners can suspend ADMIN and MEMBER users. "
+            "Workspace admins can only suspend MEMBER users. "
+            "Users cannot suspend their own membership. "
+            "Workspace ownership must be transferred before suspending the owner."
+        ),
+        responses={
+            200: WorkspaceMembershipReadSerializer,
+            400: OpenApiResponse(
+                description="Invalid membership or insufficient permissions."
+            ),
+            401: OpenApiResponse(
+                description="Authentication required."
+            ),
+        },
+        tags=["Workspaces"],
+    )
+    def post(self, request, workspace_id, user_id):
+        try:
+            membership = suspend_workspace_membership(
+                workspace=workspace_id,
+                actor=request.user,
+                user=User(pk=user_id),
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
+
+        return Response(
+            WorkspaceMembershipReadSerializer(membership).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class WorkspaceMemberReactivateView(APIView):
+    authentication_classes = [CookieJWTAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        operation_id="workspace_member_reactivate",
+        summary="Reactivate workspace member",
+        description=(
+            "Reactivates a suspended workspace membership. "
+            "The target user must be an active member of the parent organization. "
+            "Workspace owners can reactivate ADMIN and MEMBER users. "
+            "Workspace admins can only reactivate MEMBER users. "
+            "Users cannot reactivate their own membership."
+        ),
+        responses={
+            200: WorkspaceMembershipReadSerializer,
+            400: OpenApiResponse(
+                description="Invalid membership or insufficient permissions."
+            ),
+            401: OpenApiResponse(
+                description="Authentication required."
+            ),
+        },
+        tags=["Workspaces"],
+    )
+    def post(self, request, workspace_id, user_id):
+        try:
+            membership = reactivate_workspace_membership(
+                workspace=workspace_id,
+                actor=request.user,
+                user=User(pk=user_id),
             )
         except DjangoValidationError as exc:
             raise ValidationError(exc.messages) from exc

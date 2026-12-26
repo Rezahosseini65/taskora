@@ -1887,3 +1887,537 @@ class WorkspaceMemberRoleUpdateViewTests(APITestCase):
             response.status_code,
             status.HTTP_401_UNAUTHORIZED,
         )
+
+
+class WorkspaceMemberMembershipStatusViewTests(APITestCase):
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = User.objects.create_user(
+            email="status-owner@example.com",
+            password="test-password-123",
+        )
+        cls.admin = User.objects.create_user(
+            email="status-admin@example.com",
+            password="test-password-123",
+        )
+        cls.member = User.objects.create_user(
+            email="status-member@example.com",
+            password="test-password-123",
+        )
+        cls.second_admin = User.objects.create_user(
+            email="status-second-admin@example.com",
+            password="test-password-123",
+        )
+        cls.organization_admin_only = User.objects.create_user(
+            email="status-org-admin@example.com",
+            password="test-password-123",
+        )
+        cls.outsider = User.objects.create_user(
+            email="status-outsider@example.com",
+            password="test-password-123",
+        )
+
+        cls.organization = Organization.objects.create(
+            name="Status Organization",
+            created_by=cls.owner,
+        )
+
+        for user, role in [
+            (cls.owner, OrganizationRole.OWNER),
+            (cls.admin, OrganizationRole.ADMIN),
+            (cls.member, OrganizationRole.MEMBER),
+            (cls.second_admin, OrganizationRole.ADMIN),
+            (cls.organization_admin_only, OrganizationRole.ADMIN),
+        ]:
+            OrganizationMembership.objects.create(
+                organization=cls.organization,
+                user=user,
+                role=role,
+                status=OrganizationMembershipStatus.ACTIVE,
+            )
+
+        cls.workspace = Workspace.objects.create(
+            organization=cls.organization,
+            name="Status Workspace",
+            created_by=cls.owner,
+        )
+
+        for user, role in [
+            (cls.owner, WorkspaceRole.OWNER),
+            (cls.admin, WorkspaceRole.ADMIN),
+            (cls.member, WorkspaceRole.MEMBER),
+            (cls.second_admin, WorkspaceRole.ADMIN),
+        ]:
+            WorkspaceMembership.objects.create(
+                workspace=cls.workspace,
+                user=user,
+                role=role,
+                status=WorkspaceMembershipStatus.ACTIVE,
+            )
+
+    def setUp(self):
+        self.client = APIClient()
+
+    def get_url(self, user_id, action):
+        url_names = {
+            "suspend": "workspaces:workspace-member-suspend",
+            "reactivate": "workspaces:workspace-member-reactivate",
+        }
+
+        return reverse(
+            url_names[action],
+            kwargs={
+                "workspace_id": self.workspace.pk,
+                "user_id": user_id,
+            },
+        )
+
+    def perform_action(self, actor, target, action):
+        self.client.force_authenticate(user=actor)
+
+        return self.client.post(
+            self.get_url(target.pk, action),
+        )
+
+    def set_membership_status(self, user, membership_status):
+        WorkspaceMembership.objects.filter(
+            workspace=self.workspace,
+            user=user,
+        ).update(status=membership_status)
+
+    # ------------------------------------------------------------------
+    # Successful suspension
+    # ------------------------------------------------------------------
+
+    def test_owner_can_suspend_member(self):
+        response = self.perform_action(
+            self.owner,
+            self.member,
+            "suspend",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data["status"],
+            WorkspaceMembershipStatus.SUSPENDED,
+        )
+
+        membership = WorkspaceMembership.objects.get(
+            workspace=self.workspace,
+            user=self.member,
+        )
+        self.assertEqual(
+            membership.status,
+            WorkspaceMembershipStatus.SUSPENDED,
+        )
+
+    def test_owner_can_suspend_admin(self):
+        response = self.perform_action(
+            self.owner,
+            self.admin,
+            "suspend",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data["status"],
+            WorkspaceMembershipStatus.SUSPENDED,
+        )
+
+    def test_admin_can_suspend_member(self):
+        response = self.perform_action(
+            self.admin,
+            self.member,
+            "suspend",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data["status"],
+            WorkspaceMembershipStatus.SUSPENDED,
+        )
+
+    # ------------------------------------------------------------------
+    # Successful reactivation
+    # ------------------------------------------------------------------
+
+    def test_owner_can_reactivate_member(self):
+        self.set_membership_status(
+            self.member,
+            WorkspaceMembershipStatus.SUSPENDED,
+        )
+
+        response = self.perform_action(
+            self.owner,
+            self.member,
+            "reactivate",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data["status"],
+            WorkspaceMembershipStatus.ACTIVE,
+        )
+
+    def test_owner_can_reactivate_admin(self):
+        self.set_membership_status(
+            self.admin,
+            WorkspaceMembershipStatus.SUSPENDED,
+        )
+
+        response = self.perform_action(
+            self.owner,
+            self.admin,
+            "reactivate",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data["status"],
+            WorkspaceMembershipStatus.ACTIVE,
+        )
+
+    def test_admin_can_reactivate_member(self):
+        self.set_membership_status(
+            self.member,
+            WorkspaceMembershipStatus.SUSPENDED,
+        )
+
+        response = self.perform_action(
+            self.admin,
+            self.member,
+            "reactivate",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data["status"],
+            WorkspaceMembershipStatus.ACTIVE,
+        )
+
+    # ------------------------------------------------------------------
+    # Permission checks
+    # ------------------------------------------------------------------
+
+    def test_admin_cannot_suspend_another_admin(self):
+        response = self.perform_action(
+            self.admin,
+            self.second_admin,
+            "suspend",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_admin_cannot_reactivate_another_admin(self):
+        self.set_membership_status(
+            self.second_admin,
+            WorkspaceMembershipStatus.SUSPENDED,
+        )
+
+        response = self.perform_action(
+            self.admin,
+            self.second_admin,
+            "reactivate",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_member_cannot_suspend_another_member(self):
+        response = self.perform_action(
+            self.member,
+            self.admin,
+            "suspend",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_member_cannot_reactivate_another_member(self):
+        self.set_membership_status(
+            self.admin,
+            WorkspaceMembershipStatus.SUSPENDED,
+        )
+
+        response = self.perform_action(
+            self.member,
+            self.admin,
+            "reactivate",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_actor_cannot_suspend_own_membership(self):
+        response = self.perform_action(
+            self.owner,
+            self.owner,
+            "suspend",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_actor_cannot_reactivate_own_membership(self):
+        self.set_membership_status(
+            self.owner,
+            WorkspaceMembershipStatus.SUSPENDED,
+        )
+
+        response = self.perform_action(
+            self.owner,
+            self.owner,
+            "reactivate",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_organization_admin_without_workspace_membership_cannot_suspend(self):
+        response = self.perform_action(
+            self.organization_admin_only,
+            self.member,
+            "suspend",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_outsider_cannot_suspend_member(self):
+        response = self.perform_action(
+            self.outsider,
+            self.member,
+            "suspend",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    # ------------------------------------------------------------------
+    # Target membership validation
+    # ------------------------------------------------------------------
+
+    def test_nonexistent_membership_cannot_be_suspended(self):
+        target = User.objects.create_user(
+            email="status-no-membership@example.com",
+            password="test-password-123",
+        )
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=target,
+            role=OrganizationRole.MEMBER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        response = self.perform_action(
+            self.owner,
+            target,
+            "suspend",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_nonexistent_membership_cannot_be_reactivated(self):
+        target = User.objects.create_user(
+            email="status-no-membership-reactivate@example.com",
+            password="test-password-123",
+        )
+        OrganizationMembership.objects.create(
+            organization=self.organization,
+            user=target,
+            role=OrganizationRole.MEMBER,
+            status=OrganizationMembershipStatus.ACTIVE,
+        )
+
+        response = self.perform_action(
+            self.owner,
+            target,
+            "reactivate",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_membership_cannot_be_suspended_again(self):
+        self.set_membership_status(
+            self.member,
+            WorkspaceMembershipStatus.SUSPENDED,
+        )
+
+        response = self.perform_action(
+            self.owner,
+            self.member,
+            "suspend",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_active_membership_cannot_be_reactivated(self):
+        response = self.perform_action(
+            self.owner,
+            self.member,
+            "reactivate",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_left_membership_cannot_be_reactivated(self):
+        self.set_membership_status(
+            self.member,
+            WorkspaceMembershipStatus.LEFT,
+        )
+
+        response = self.perform_action(
+            self.owner,
+            self.member,
+            "reactivate",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_workspace_owner_cannot_be_suspended(self):
+        response = self.perform_action(
+            self.admin,
+            self.owner,
+            "suspend",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    # ------------------------------------------------------------------
+    # Organization and workspace validation
+    # ------------------------------------------------------------------
+
+    def test_target_without_active_organization_membership_cannot_be_reactivated(self):
+        self.set_membership_status(
+            self.member,
+            WorkspaceMembershipStatus.SUSPENDED,
+        )
+
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.member,
+        ).update(
+            status=OrganizationMembershipStatus.SUSPENDED,
+        )
+
+        response = self.perform_action(
+            self.owner,
+            self.member,
+            "reactivate",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_suspended_organization_actor_cannot_suspend_member(self):
+        OrganizationMembership.objects.filter(
+            organization=self.organization,
+            user=self.owner,
+        ).update(
+            status=OrganizationMembershipStatus.SUSPENDED,
+        )
+
+        response = self.perform_action(
+            self.owner,
+            self.member,
+            "suspend",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_workspace_cannot_suspend_member(self):
+        self.workspace.soft_delete()
+
+        response = self.perform_action(
+            self.owner,
+            self.member,
+            "suspend",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_deleted_organization_cannot_reactivate_member(self):
+        self.set_membership_status(
+            self.member,
+            WorkspaceMembershipStatus.SUSPENDED,
+        )
+        self.organization.soft_delete()
+
+        response = self.perform_action(
+            self.owner,
+            self.member,
+            "reactivate",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    # ------------------------------------------------------------------
+    # Authentication
+    # ------------------------------------------------------------------
+
+    def test_unauthenticated_user_cannot_suspend_member(self):
+        response = self.client.post(
+            self.get_url(self.member.pk, "suspend"),
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    def test_unauthenticated_user_cannot_reactivate_member(self):
+        response = self.client.post(
+            self.get_url(self.member.pk, "reactivate"),
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
